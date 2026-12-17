@@ -6612,25 +6612,24 @@ fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
             );
         }
         Tool::Blur => {
-            // Sharp line dissolving into dashes and dots — reads as "blur"
-            // (the old ring + dot looked like a target/radio button).
-            let x0 = c.x - s * 0.85;
-            let x1 = c.x + s * 0.85;
-            painter.line_segment(
-                [pos2(x0, c.y - s * 0.6), pos2(x1, c.y - s * 0.6)],
-                stroke,
-            );
-            for i in 0..3 {
-                let seg = (x1 - x0 - 2.0 * s * 0.22) / 3.0;
-                let sx = x0 + i as f32 * (seg + s * 0.22);
-                painter.line_segment(
-                    [pos2(sx, c.y), pos2(sx + seg, c.y)],
-                    Stroke::new(1.7, color.linear_multiply(0.7)),
-                );
-            }
-            for i in 0..5 {
-                let dx = x0 + 2.0 + i as f32 * ((x1 - x0 - 4.0) / 4.0);
-                painter.circle_filled(pos2(dx, c.y + s * 0.6), 1.1, soft);
+            // A mosaic that dissolves left→right — pixelate/blur. (The old
+            // solid/dashed/dotted lines read as a "line style" picker.)
+            let cell = s * 0.5;
+            let gap = s * 0.16;
+            let x0 = c.x - (cell * 1.5 + gap);
+            let y0 = c.y - (cell * 1.5 + gap);
+            for row in 0..3 {
+                for col in 0..3 {
+                    let fade = 1.0 - (col as f32) * 0.32;
+                    let r = Rect::from_min_size(
+                        pos2(
+                            x0 + col as f32 * (cell + gap),
+                            y0 + row as f32 * (cell + gap),
+                        ),
+                        vec2(cell, cell),
+                    );
+                    painter.rect_filled(r, CornerRadius::same(1), color.linear_multiply(fade));
+                }
             }
         }
         Tool::Bucket => {
@@ -6699,10 +6698,11 @@ fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
         }
         Tool::Highlighter => {
             // A WIDE chisel marker stroke with a soft band under it — the width
-            // is what separates it from the thin Brush squiggle.
+            // is what separates it from the thin Brush squiggle. Uses the same
+            // ink as its neighbours (was a heavier grey that broke the row).
             let butt = pos2(c.x + s * 0.86, c.y - s * 0.92);
             let tip = pos2(c.x - s * 0.3, c.y - s * 0.02);
-            painter.line_segment([butt, tip], Stroke::new(s * 0.62, color.linear_multiply(0.8)));
+            painter.line_segment([butt, tip], Stroke::new(s * 0.52, color));
             let band = Rect::from_center_size(
                 pos2(c.x, c.y + s * 0.68),
                 vec2(s * 1.8, s * 0.4),

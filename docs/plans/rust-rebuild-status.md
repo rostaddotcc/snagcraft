@@ -2592,3 +2592,19 @@ spotlight as a "stick figure". Redesigned both in `icon()`:
 Recurring-loop bugs re-verified fresh this wakeup (Bot Screen :20): X hides editor to widget (app
 alive) and widget × restores it; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks.
 (Note: `show_widget` had been left false by a prior ×-click test; re-enabled for a clean live state.)
+
+
+### 2026-12-17 — W66: blur icon de-ambiguoused + highlighter ink consistency
+
+- **Blur** → a 3×3 mosaic of squares fading left→right (pixelate/blur). The old solid/dashed/dotted
+  lines read as a "line style" picker; the dissolving mosaic is the standard blur metaphor.
+- **Highlighter** → the chisel marker now uses the same dark ink as its neighbours (was a heavier
+  grey that broke the row's weight/color consistency); the soft highlight band beneath stays.
+- Live review: set **8/10**, crisp and consistent; blur + highlighter now clearly readable. Remaining
+  subjective nit: the fill/bucket glyph (tilted body + paint drop) is the least instant read — it is
+  acceptable with its tooltip; a future pass could try a droplet-on-surface variant.
+- Full ui-egui suite green: 42 binaries, 0 FAILED; toolbar snapshots refreshed.
+
+Recurring-loop bugs re-verified fresh again this wakeup (Bot Screen :20): X hides editor to widget
+(app alive) + widget × restores; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks.
+`show_widget` re-enabled after the restore-test left it false.
