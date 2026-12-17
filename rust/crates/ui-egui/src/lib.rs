@@ -6863,6 +6863,31 @@ fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(pal_muted(ui)).size(11.5));
 }
 
+/// W70: a conic rainbow ring marks the custom-color slot so it never reads as a
+/// duplicate preset swatch (the chosen color still shows in the center). Drawn as
+/// solid-color arc segments (not a Gouraud mesh) so rasterization is deterministic
+/// for the kittest snapshots.
+fn custom_color_ring(painter: &egui::Painter, rect: Rect) {
+    let c = rect.center();
+    let r_out = rect.width() * 0.5 + 1.5;
+    let r_in = r_out - 3.0;
+    let n = 24;
+    let pt = |a: f32, r: f32| pos2(c.x + r * a.cos(), c.y + r * a.sin());
+    for i in 0..n {
+        let t0 = i as f32 / n as f32;
+        let t1 = (i + 1) as f32 / n as f32;
+        let a0 = t0 * std::f32::consts::TAU;
+        let a1 = t1 * std::f32::consts::TAU;
+        let rgb = egui::ecolor::Hsva::new((t0 + t1) * 0.5, 0.9, 1.0, 1.0).to_srgb();
+        let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        painter.add(egui::Shape::convex_polygon(
+            vec![pt(a0, r_out), pt(a1, r_out), pt(a1, r_in), pt(a0, r_in)],
+            col,
+            Stroke::NONE,
+        ));
+    }
+}
+
 fn palette(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
     let accent = pal_accent(ui);
     // W30: unselected swatches need a ring that reads against the rail in
@@ -6892,13 +6917,17 @@ fn palette(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
     }
     // W29: the custom-color slot matches the swatch footprint — the default
     // button is interact_size wide and read as an unlabeled fill chip.
+    // W70: set it apart and ring it with a conic rainbow so it never reads as a
+    // duplicate preset swatch (the current color still shows in the center).
+    ui.add_space(4.0);
     let custom = ui
         .scope(|ui| {
             ui.spacing_mut().interact_size = vec2(20.0, 20.0);
             ui.color_edit_button_srgba(&mut app.color)
         })
         .inner;
-    custom.on_hover_text("Custom color");
+    custom_color_ring(ui.painter(), custom.rect);
+    custom.on_hover_text("Custom color…");
     ui.separator();
 }
 

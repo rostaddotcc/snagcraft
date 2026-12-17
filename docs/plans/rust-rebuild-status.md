@@ -2669,3 +2669,24 @@ dirty, clears when clean). Status-bar snapshots refreshed (the added readouts ch
 
 Recurring-loop bugs re-verified fresh again this wakeup: X hides editor to widget (app alive) + widget
 × restores; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks. No 90° flip.
+
+
+### 2026-12-17 — W70: custom-color slot no longer masquerades as a duplicate swatch
+
+Vision review flagged the custom-color picker as "confusingly indistinguishable" from a preset — with
+red selected it rendered as a second red squircle (same size/radius/spacing, no affordance). Fix:
+- set the slot apart (`add_space(4)`) and ring it with a **conic rainbow** (the universal "pick any
+  color" affordance); the chosen color still shows in the center chip. Tooltip "Custom color…".
+- **Determinism pitfall found & fixed:** the first implementation used a Gouraud-shaded `egui::Mesh`
+  (per-vertex colors). That rasterized *non-deterministically* in kittest — 3 toolbar snapshots
+  (w4_widget_recording / w4_settings_watermark / w4_ocr_window) passed on the UPDATE_SNAPSHOTS pass but
+  failed on every re-verify with an identical ~895px diff. Rewrote the ring as **solid-color arc
+  segments** (`Shape::convex_polygon`, one quad per hue step) — deterministic. Two consecutive full
+  verify passes now both green. Lesson: for kittest-stable pixels, prefer solid fills over
+  vertex-colored meshes.
+
+Live-verified: the custom slot is a circular rainbow ring + center chip, unmistakable next to the
+square presets. Full ui-egui suite green (44 binaries, 0 FAILED), snapshots refreshed and stable.
+
+Recurring-loop bugs re-verified fresh again this wakeup: X hides editor to widget (app alive) + widget
+× restores; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks. No 90° flip.
