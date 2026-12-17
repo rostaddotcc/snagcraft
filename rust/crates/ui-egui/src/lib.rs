@@ -6633,32 +6633,35 @@ fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
             }
         }
         Tool::Bucket => {
-            // Tilted paint bucket pouring a drop — the universal "fill" glyph
-            // (the upright pail + handle read as a crown/basket).
-            let (sin, cos) = (0.5_f32.sin(), 0.5_f32.cos());
-            let rot = |p: Pos2| {
-                let d = p - c;
-                pos2(c.x + d.x * cos - d.y * sin, c.y + d.x * sin + d.y * cos)
-            };
-            let rim_y = c.y - s * 0.55;
-            let bot_y = c.y + s * 0.45;
-            painter.add(Shape::closed_line(
+            // Upright paint bucket: tapered body + an elliptical mouth (the
+            // container cue) + a drop of paint. Upright reads as a bucket far
+            // better than a tilted quadrilateral (which read as a square/stamp).
+            let rim_y = c.y - s * 0.45;
+            let bot_y = c.y + s * 0.6;
+            // Body: left wall, bottom, right wall (open at the mouth).
+            painter.add(Shape::line(
                 vec![
-                    rot(pos2(c.x - s * 0.62, rim_y)),
-                    rot(pos2(c.x + s * 0.62, rim_y)),
-                    rot(pos2(c.x + s * 0.42, bot_y)),
-                    rot(pos2(c.x - s * 0.42, bot_y)),
+                    pos2(c.x - s * 0.62, rim_y),
+                    pos2(c.x - s * 0.44, bot_y),
+                    pos2(c.x + s * 0.44, bot_y),
+                    pos2(c.x + s * 0.62, rim_y),
                 ],
                 stroke,
             ));
-            // A falling paint drop (teardrop) off the spout.
-            let drop = pos2(c.x + s * 0.78, c.y + s * 0.72);
+            // Elliptical mouth.
+            painter.add(Shape::ellipse_stroke(
+                pos2(c.x, rim_y),
+                vec2(s * 0.62, s * 0.2),
+                stroke,
+            ));
+            // A drop of paint beside the bucket.
+            let drop = pos2(c.x + s * 0.82, c.y + s * 0.5);
             painter.circle_filled(drop, s * 0.2, color);
             painter.add(Shape::convex_polygon(
                 vec![
-                    pos2(drop.x, drop.y - s * 0.44),
-                    pos2(drop.x - s * 0.17, drop.y - s * 0.02),
-                    pos2(drop.x + s * 0.17, drop.y - s * 0.02),
+                    pos2(drop.x, drop.y - s * 0.42),
+                    pos2(drop.x - s * 0.16, drop.y - s * 0.02),
+                    pos2(drop.x + s * 0.16, drop.y - s * 0.02),
                 ],
                 color,
                 Stroke::NONE,

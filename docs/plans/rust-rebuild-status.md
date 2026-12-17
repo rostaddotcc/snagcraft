@@ -2608,3 +2608,22 @@ alive) and widget × restores it; compact flärp horizontal 116×58 → expanded
 Recurring-loop bugs re-verified fresh again this wakeup (Bot Screen :20): X hides editor to widget
 (app alive) + widget × restores; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks.
 `show_widget` re-enabled after the restore-test left it false.
+
+
+### 2026-12-17 — W67: fill/bucket icon now an unmistakable paint bucket (icon thread closed)
+
+The fill/bucket glyph was the last flagged icon (a tilted quadrilateral + drop read as a
+"square/stamp"). Tried a tilted bucket with a rotated elliptical rim — still read as a tilted
+square. Final: an **upright** paint bucket — tapered body (wider rim, narrower base) + an
+**elliptical mouth** on top (the container cue) + a paint drop beside it. Vision review: "unambiguous
+and instantly recognizable as the fill tool", distinct from its neighbours. No handle arc (the old
+arc-over-top was what read as a crown).
+
+Icon-polish thread is now complete: select/crop/arrow/text/shape/blur(mosaic)/bucket/brush(squiggle)/
+spotlight(spot-in-dashed-ring)/highlighter/callout/step/magnify all read clearly; set ~8/10, crisp and
+consistent. Full ui-egui suite green (0 FAILED); toolbar snapshots refreshed.
+
+Recurring-loop bugs re-verified fresh again (Bot Screen :20): X hides editor to widget (app alive) +
+widget × restores editor; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks @1308,28.
+Note: restoring via the widget × also sets show_widget=false (× = close widget), so re-enable it when
+a visible widget is wanted for testing.
