@@ -2627,3 +2627,26 @@ Recurring-loop bugs re-verified fresh again (Bot Screen :20): X hides editor to 
 widget × restores editor; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks @1308,28.
 Note: restoring via the widget × also sets show_widget=false (× = close widget), so re-enable it when
 a visible widget is wanted for testing.
+
+
+### 2026-12-17 — W68: blank screen-sized canvas is welcoming, not a stark void
+
+W63 made the startup blank canvas match the screen resolution, but that inadvertently removed the
+friendly empty-state card (which only showed when `doc() == None`; the startup canvas is now a real
+blank `Document`). The live startup screen was a stark white void with no guidance — against the
+"easy for anyone, no guessing" goal.
+
+Fix: a centralized `Session.blank_canvas` flag — set true by `doc.new` (startup / New canvas), cleared
+by `load_surface` (any captured/opened/pasted image). `Session::is_blank_canvas()` = flag && no
+annotations. The canvas render overlays the existing `empty_state` card (icon mark, "No capture yet",
+PrintScreen / Shift+PrintScreen / Capture guidance with key chips, auto-save note) whenever
+`is_blank_canvas()`. Verified live on Bot Screen :20:
+- blank screen-sized canvas shows the centered guidance card;
+- drawing an arrow (even starting over the card) hides it;
+- loading an image clears the flag (by construction) and hides it.
+
+New gate `w68_blank_canvas.rs` (4 tests): blank shows guidance; annotation hides it; New-canvas brings
+it back; loaded image hides it. Engine suite 48/48; full ui-egui suite green (0 FAILED).
+
+Recurring-loop bugs re-verified fresh again this wakeup: X hides editor to widget (app alive) + widget
+× restores; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks. No 90° flip.

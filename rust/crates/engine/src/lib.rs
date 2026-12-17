@@ -73,6 +73,11 @@ pub struct Session {
     /// Content equality (not history depth) — depth stalls at the 80-step
     /// cap, which made edits past a full buffer look clean.
     saved_doc: Option<Document>,
+    /// W68: true while the document is a blank canvas created by `doc.new`
+    /// (startup / New canvas) rather than a loaded image. The UI overlays the
+    /// friendly empty-state guidance on a pristine blank canvas; loading any
+    /// image (`load_surface`) clears it. Annotations also hide the overlay.
+    blank_canvas: bool,
     /// Bundled OFL faces for CPU text raster (family, bold, face). Built once
     /// from the text crate's embedded FontDb — identical in UI, CLI and export.
     faces: Vec<(String, bool, ab_glyph::FontArc)>,
@@ -143,6 +148,7 @@ impl Session {
             doc: None,
             history: History::default(),
             saved_doc: None,
+            blank_canvas: false,
             faces,
             settings: snagcraft_io::settings::load(),
             #[cfg(feature = "native")]
@@ -216,7 +222,19 @@ impl Session {
 
     /// Replace the document with a captured/opened surface (clears history).
     pub fn load_surface(&mut self, surface: Surface) {
+        self.blank_canvas = false;
         self.replace_doc(Document::new(surface));
+    }
+
+    /// W68: a pristine blank canvas (from `doc.new`) with no annotations — the
+    /// UI shows the friendly empty-state guidance over it.
+    pub fn is_blank_canvas(&self) -> bool {
+        self.blank_canvas
+            && self
+                .doc
+                .as_ref()
+                .map(|d| d.objects.is_empty())
+                .unwrap_or(false)
     }
 
     fn replace_doc(&mut self, doc: Document) {
@@ -513,6 +531,7 @@ fn cmd_doc_new(s: &mut Session, p: Value) -> Result<Value, CommandError> {
     } else {
         Document::white(size)
     });
+    s.blank_canvas = true;
     Ok(json!({"width": w as u32, "height": h as u32}))
 }
 

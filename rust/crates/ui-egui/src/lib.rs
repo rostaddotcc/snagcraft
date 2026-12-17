@@ -8934,6 +8934,13 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 StrokeKind::Outside,
             );
 
+            // W68: a pristine blank canvas (startup / New canvas, no image and
+            // no annotations) gets the friendly empty-state guidance overlaid,
+            // so the screen-sized white sheet is welcoming rather than stark.
+            if app.sess().is_blank_canvas() {
+                empty_state(ui, avail);
+            }
+
             // Selection outline (objects are baked into the composite).
             if let Some(id) = app.selected
                 && let Some(obj) = app.sess().doc().and_then(|d| d.get(id))
