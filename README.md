@@ -12,6 +12,15 @@ Bugs, ideas and test reports are welcome — from **humans and AI agents alike**
 See [Reporting bugs & requesting features](#-bugs-ideas--feedback) for how we like
 them served.
 
+> [!IMPORTANT]
+> **The pure-Rust rebuild lives in [`rust/`](rust/).** A native egui/eframe rewrite of
+> SnagCraft — no Tauri, no webview — with the same capture → annotate → share flow,
+> plus recording, scrolling capture, OCR and timelapse. Browse it at
+> [`rust/`](https://github.com/rostaddotcc/snagcraft/tree/main/rust) and read its
+> [README](rust/README.md). Build it with `cd rust && cargo build -p snagcraft`.
+> The Tauri app described below is the original shipped build; the Rust edition is the
+> active rewrite.
+
 ## The app
 
 | | |
@@ -19,6 +28,7 @@ them served.
 | Download | [Latest release](https://github.com/rostaddotcc/snagcraft/releases/latest) |
 | Stack | Tauri 2 — Rust backend, web frontend (Vite + TS, Fabric.js editor) |
 | Source | repo root (`src/`, `src-tauri/`) |
+| **Rust edition** | **[`rust/`](rust/) — native egui/eframe, no webview (active rewrite)** |
 
 ## Install
 
