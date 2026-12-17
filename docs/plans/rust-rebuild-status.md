@@ -2574,3 +2574,21 @@ window-corner resize handles, so `button_response.clicked()` never fires; an **a
 Both recurring-loop bugs remain fixed & live-verified: X hides editor to widget/tray (Wayland uses
 Minimized + xdg_activation restore), and the compact flärp is horizontal (116×58) matching the
 horizontal expanded bar (304×60) — no 90° flip.
+
+
+### 2026-12-17 — W65: tool-icon clarity (bucket + spotlight de-ambiguoused)
+
+Vision review flagged two icons as unreadable: the fill/bucket read as a "crown/basket" and the
+spotlight as a "stick figure". Redesigned both in `icon()`:
+- **Bucket/fill** → tilted paint bucket (rotated trapezoid) with a falling teardrop of paint off the
+  spout — the universal "fill" glyph.
+- **Spotlight** → a bright filled spot inside a dashed dim-ring (the spotlight "hole"), instead of a
+  lamp + 3 rays that read as head + legs.
+- Live review: icon set now **8/10** (was 4/10); both flagged icons now clearly recognizable. Remaining
+  nits for a later pass: the blur icon (solid/dashed/dotted lines) is the weakest read, bucket is
+  handle-less, highlighter glyph is heavier than its line-icon neighbours.
+- Full ui-egui suite green: 42 binaries, 0 FAILED; toolbar snapshots refreshed.
+
+Recurring-loop bugs re-verified fresh this wakeup (Bot Screen :20): X hides editor to widget (app
+alive) and widget × restores it; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks.
+(Note: `show_widget` had been left false by a prior ×-click test; re-enabled for a clean live state.)

@@ -6634,25 +6634,35 @@ fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
             }
         }
         Tool::Bucket => {
-            // Upright paint bucket: tapered body and an arched handle.
-            let rim_y = c.y - s * 0.3;
-            let bottom_y = c.y + s * 0.85;
+            // Tilted paint bucket pouring a drop — the universal "fill" glyph
+            // (the upright pail + handle read as a crown/basket).
+            let (sin, cos) = (0.5_f32.sin(), 0.5_f32.cos());
+            let rot = |p: Pos2| {
+                let d = p - c;
+                pos2(c.x + d.x * cos - d.y * sin, c.y + d.x * sin + d.y * cos)
+            };
+            let rim_y = c.y - s * 0.55;
+            let bot_y = c.y + s * 0.45;
             painter.add(Shape::closed_line(
                 vec![
-                    pos2(c.x - s * 0.72, rim_y),
-                    pos2(c.x + s * 0.72, rim_y),
-                    pos2(c.x + s * 0.5, bottom_y),
-                    pos2(c.x - s * 0.5, bottom_y),
+                    rot(pos2(c.x - s * 0.62, rim_y)),
+                    rot(pos2(c.x + s * 0.62, rim_y)),
+                    rot(pos2(c.x + s * 0.42, bot_y)),
+                    rot(pos2(c.x - s * 0.42, bot_y)),
                 ],
                 stroke,
             ));
-            painter.add(Shape::line(
+            // A falling paint drop (teardrop) off the spout.
+            let drop = pos2(c.x + s * 0.78, c.y + s * 0.72);
+            painter.circle_filled(drop, s * 0.2, color);
+            painter.add(Shape::convex_polygon(
                 vec![
-                    pos2(c.x - s * 0.4, rim_y),
-                    pos2(c.x, rim_y - s * 0.62),
-                    pos2(c.x + s * 0.4, rim_y),
+                    pos2(drop.x, drop.y - s * 0.44),
+                    pos2(drop.x - s * 0.17, drop.y - s * 0.02),
+                    pos2(drop.x + s * 0.17, drop.y - s * 0.02),
                 ],
-                stroke,
+                color,
+                Stroke::NONE,
             ));
         }
         Tool::Brush => {
@@ -6669,18 +6679,21 @@ fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
             painter.add(Shape::line(pts, Stroke::new(2.0, color)));
         }
         Tool::Spotlight => {
-            // A small lamp circle casting three diverging rays — a solid ink
-            // pool read as a dark shadow, not as light.
-            let lamp = pos2(c.x, c.y - s * 0.62);
-            painter.circle_filled(lamp, s * 0.34, color);
-            let ray = Stroke::new(1.7, color.linear_multiply(0.62));
-            for (dx, dy) in [(-0.85_f32, 0.95_f32), (0.0, 1.1), (0.85, 0.95)] {
+            // A bright spot inside a dashed dim-ring — the spotlight "hole".
+            // (The old lamp + 3 rays read as a stick figure.)
+            painter.circle_filled(c, s * 0.4, color);
+            let r = s * 0.92;
+            let n = 16;
+            let ring = Stroke::new(1.6, color.linear_multiply(0.7));
+            for i in (0..n).step_by(2) {
+                let a0 = i as f32 / n as f32 * std::f32::consts::TAU;
+                let a1 = (i + 1) as f32 / n as f32 * std::f32::consts::TAU;
                 painter.line_segment(
                     [
-                        pos2(lamp.x + dx * s * 0.42, lamp.y + s * 0.58),
-                        pos2(lamp.x + dx * s, lamp.y + dy * s),
+                        pos2(c.x + r * a0.cos(), c.y + r * a0.sin()),
+                        pos2(c.x + r * a1.cos(), c.y + r * a1.sin()),
                     ],
-                    ray,
+                    ring,
                 );
             }
         }
