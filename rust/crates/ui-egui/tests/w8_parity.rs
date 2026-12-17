@@ -144,7 +144,7 @@ fn upload_menu_refuses_without_an_image() {
         .dispatch("doc.close", serde_json::json!({}))
         .expect("doc.close");
     h.run_steps(1);
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(2);
     h.get_by_label("Upload…").click();
     h.run_steps(1);
@@ -163,7 +163,7 @@ fn upload_menu_requires_an_endpoint() {
     h.state_mut().settings.upload_url = String::new();
     h.run_steps(1);
 
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(2);
     h.get_by_label("Upload…").click();
     h.run_steps(1);
@@ -187,7 +187,7 @@ fn upload_menu_posts_the_image_and_copies_the_link() {
     h.state_mut().settings.upload_url = endpoint;
     h.run_steps(1);
 
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(2);
     h.get_by_label("Upload…").click();
     h.run_steps(2);
@@ -231,7 +231,7 @@ fn upload_menu_reports_an_endpoint_without_a_link() {
     h.state_mut().settings.upload_url = endpoint;
     h.run_steps(1);
 
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(2);
     h.get_by_label("Upload…").click();
     h.run_steps(2);

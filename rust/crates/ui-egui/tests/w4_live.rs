@@ -171,7 +171,7 @@ fn ocr_window_shows_the_text_and_copies_it() {
 fn timelapse_dialog_opens_from_the_capture_menu() {
     let mut h = harness(egui::vec2(1100.0, 760.0), false);
     h.run_steps(3);
-    h.get_by_label("Capture").click();
+    h.get_by_label("Capture").click_accesskit();
     h.run_steps(2);
     h.get_by_label("Timelapse…").click();
     h.run_steps(2);
@@ -194,7 +194,7 @@ fn timelapse_dialog_opens_from_the_capture_menu() {
 fn capture_menu_lists_every_live_action() {
     let mut h = harness(egui::vec2(1100.0, 760.0), false);
     h.run_steps(3);
-    h.get_by_label("Capture").click();
+    h.get_by_label("Capture").click_accesskit();
     h.run_steps(2);
     for label in [
         "Full screen",

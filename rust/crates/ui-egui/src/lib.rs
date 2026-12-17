@@ -8724,69 +8724,66 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 w.hovered.expansion = 1.0;
             }
             ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    #[cfg(feature = "native")]
-                    let capturing = app.capture_rx.is_some();
-                    if settings_button(ui).clicked() {
-                        app.settings_open = true;
-                    }
-                    let (can_redo, can_undo) = {
-                        let sess = app.sess();
-                        (sess.can_redo(), sess.can_undo())
-                    };
-                    ui.add_enabled_ui(can_redo, |ui| {
-                        if ui.button(egui::RichText::new("Redo").size(13.0)).on_hover_text("Ctrl+Shift+Z").clicked() {
-                            app.dispatch("edit.redo", serde_json::json!({}));
-                        }
-                    });
-                    ui.add_enabled_ui(can_undo, |ui| {
-                        if ui.button(egui::RichText::new("Undo").size(13.0)).on_hover_text("Ctrl+Z").clicked() {
-                            app.dispatch("edit.undo", serde_json::json!({}));
-                        }
-                    });
-                    ui.separator();
-                    if ui.button(egui::RichText::new("Copy").size(13.0)).on_hover_text("Copy image to clipboard (Ctrl+C)").clicked() {
-                        app.copy_to_clipboard();
-                    }
-                    if ui.button(egui::RichText::new("Save").size(13.0)).on_hover_text("Save a flattened copy into your save folder (Ctrl+S)").clicked() {
-                        app.save_now();
-                    }
-                    ui.separator();
-                    let recent_chip = egui::Button::new(
-                        egui::RichText::new(format!("Recent ({})", app.recent_count())).size(12.5),
-                    ).selected(app.film_open);
-                    if ui.add(recent_chip).on_hover_text("Show or hide recent captures").clicked() {
-                        app.film_open = !app.film_open;
-                    }
-                    #[cfg(feature = "native")]
-                    file_menu(ui, app);
-                    #[cfg(feature = "native")]
-                    capture_menu(ui, app);
-                    #[cfg(feature = "native")]
-                    ui.add_enabled_ui(!capturing, |ui| {
-                        if ui.button(egui::RichText::new("OCR").size(13.0)).on_hover_text("Grab text (OCR) from the current image").clicked() {
-                            app.run_ocr();
-                        }
-                    });
-                    ui.separator();
-                    // Tools fill the rest of the row, left to right, one row only.
-                    let width = ui.available_width();
-                    ui.allocate_ui_with_layout(vec2(width, 36.0), Layout::left_to_right(Align::Center), |ui| {
-                        egui::ScrollArea::horizontal().id_salt("toolbar-tools").show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
-                                for tool in Tool::ALL {
-                                    if matches!(tool, Tool::Arrow | Tool::Callout) {
-                                        ui.add_space(2.0); ui.separator(); ui.add_space(2.0);
-                                    }
-                                    if tool_button(ui, tool, app.tool == tool).clicked() {
-                                        app.select_tool(tool);
-                                    }
+                // W64: File + Capture lead at the top-left (left-to-right pass).
+                #[cfg(feature = "native")]
+                file_menu(ui, app);
+                #[cfg(feature = "native")]
+                capture_menu(ui, app);
+                ui.separator();
+                let right_w = 440.0;
+                let tools_w = (ui.available_width() - right_w).max(200.0);
+                ui.allocate_ui_with_layout(vec2(tools_w, 36.0), Layout::left_to_right(Align::Center), |ui| {
+                    egui::ScrollArea::horizontal().id_salt("toolbar-tools").show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
+                            for tool in Tool::ALL {
+                                if matches!(tool, Tool::Arrow | Tool::Callout) {
+                                    ui.add_space(2.0); ui.separator(); ui.add_space(2.0);
                                 }
-                            });
+                                if tool_button(ui, tool, app.tool == tool).clicked() {
+                                    app.select_tool(tool);
+                                }
+                            }
                         });
                     });
                 });
+                ui.separator();
+                #[cfg(feature = "native")]
+                let capturing = app.capture_rx.is_some();
+                #[cfg(feature = "native")]
+                ui.add_enabled_ui(!capturing, |ui| {
+                    if ui.button(egui::RichText::new("OCR").size(13.0)).on_hover_text("Grab text (OCR) from the current image").clicked() {
+                        app.run_ocr();
+                    }
+                });
+                let recent_chip = egui::Button::new(
+                    egui::RichText::new(format!("Recent ({})", app.recent_count())).size(12.5),
+                ).selected(app.film_open);
+                if ui.add(recent_chip).on_hover_text("Show or hide recent captures").clicked() {
+                    app.film_open = !app.film_open;
+                }
+                ui.separator();
+                if ui.button(egui::RichText::new("Save").size(13.0)).on_hover_text("Save a flattened copy into your save folder (Ctrl+S)").clicked() {
+                    app.save_now();
+                }
+                if ui.button(egui::RichText::new("Copy").size(13.0)).on_hover_text("Copy image to clipboard (Ctrl+C)").clicked() {
+                    app.copy_to_clipboard();
+                }
+                ui.separator();
+                let (can_redo, can_undo) = { let sess = app.sess(); (sess.can_redo(), sess.can_undo()) };
+                ui.add_enabled_ui(can_undo, |ui| {
+                    if ui.button(egui::RichText::new("Undo").size(13.0)).on_hover_text("Ctrl+Z").clicked() {
+                        app.dispatch("edit.undo", serde_json::json!({}));
+                    }
+                });
+                ui.add_enabled_ui(can_redo, |ui| {
+                    if ui.button(egui::RichText::new("Redo").size(13.0)).on_hover_text("Ctrl+Shift+Z").clicked() {
+                        app.dispatch("edit.redo", serde_json::json!({}));
+                    }
+                });
+                if settings_button(ui).clicked() {
+                    app.settings_open = true;
+                }
             });
         });
 

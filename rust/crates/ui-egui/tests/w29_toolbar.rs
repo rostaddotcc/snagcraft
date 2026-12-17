@@ -70,7 +70,7 @@ fn file_menu_carries_the_moved_document_ops() {
     let dir = scratch("menu");
     let mut h = harness(&dir, 1100.0);
     h.run_steps(2);
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(3);
     let _ = h.get_by_label("Open…");
     let _ = h.get_by_label("Export…");

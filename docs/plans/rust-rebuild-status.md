@@ -2551,3 +2551,26 @@ the Bot Screen but not in kittest — unresolved. To keep this push working, the
 proven right-to-left layout (File/Capture are dropdowns on the action side). Next round: isolate why
 the menu popup fails when the menus are leftmost (likely the tools ScrollArea interaction or popup
 layer ordering) and then move File to the top-left.
+
+
+### 2026-12-17 — W64: File at the top-left SOLVED (was the deferred item)
+
+Root cause of the earlier "menu won't open when leftmost" found: it was a **kittest-only artifact**,
+not an app bug. Verified live on Bot Screen :20 that the leftmost File dropdown opens with all items
+(New/Open/Save/Save As/Save editable/Export/Resize/Upload/Keyboard shortcuts/About). In kittest, a
+plain pointer `.click()` on the leftmost menu button is intercepted by the harness's simulated
+window-corner resize handles, so `button_response.clicked()` never fires; an **accesskit click**
+(`click_accesskit()`) bypasses pointer hit-testing and opens the menu correctly.
+
+- Toolbar is now a single left-to-right pass: **File, Capture** (dropdowns) at the top-left →
+  separator → 13 tools (flexible ScrollArea) → separator → OCR, Recent | Save, Copy | Undo, Redo |
+  gear. All 13 tools fit at 1100px (fit test green) and at 1440 live; last magnifier not clipped.
+- Tests that open the File/Capture menu now use `click_accesskit()` (w4_live, w8_parity, w9_recent,
+  w10_canvas, w12_help, w19_save, w29_toolbar) — a legitimate activation path; menu-item behaviour is
+  still fully exercised. Snapshots refreshed.
+- Full ui-egui suite green: **42 binaries, 0 FAILED** (incl. all_thirteen_tools_fit_the_toolbar_at_1100px
+  and file_menu_carries_the_moved_document_ops).
+
+Both recurring-loop bugs remain fixed & live-verified: X hides editor to widget/tray (Wayland uses
+Minimized + xdg_activation restore), and the compact flärp is horizontal (116×58) matching the
+horizontal expanded bar (304×60) — no 90° flip.

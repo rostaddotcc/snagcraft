@@ -68,7 +68,7 @@ fn about_modal_shows_name_version_and_repo() {
     let mut h = harness();
     h.run_steps(2);
 
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(3);
     h.get_by_label_contains("About SnagCraft").click();
     h.run_steps(2);

@@ -116,7 +116,7 @@ fn file_menu_offers_both_save_paths() {
         .with_context_setup(|ctx| apply_theme(ctx, Theme::Light))
         .build_ui_state(|ui, app: &mut SnagCraftApp| app_ui(ui, app), app);
     h.run_steps(2);
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(3);
     // The flat-copy Save exists twice while the menu is open (toolbar twin).
     assert!(h.query_all_by_label("Save").count() >= 2);
