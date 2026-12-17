@@ -1027,6 +1027,9 @@ pub struct SnagCraftApp {
     /// Canvas view zoom on top of the fit-to-window scale (Ctrl+scroll).
     /// 1.0 is the untouched fit, so a fresh session renders byte-identically.
     pub view_zoom: f32,
+    /// W69: the last rendered canvas scale (fit × view_zoom), so the status bar
+    /// can show the true zoom % (100% = one image pixel per screen pixel).
+    pub last_scale: f32,
     /// Floating widget: folded tab vs expanded pill.
     pub widget_expanded: bool,
     /// Tray icon actually registered (hide-to-tray is only safe then).
@@ -1240,6 +1243,7 @@ impl SnagCraftApp {
             shortcuts_open: false,
             about_open: false,
             view_zoom: 1.0,
+            last_scale: 1.0,
             settings_open: false,
             new_canvas_open: false,
             new_canvas_w: 1280.0,
@@ -8833,6 +8837,15 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                             .color(pal_muted(ui))
                             .size(11.0),
                     );
+                    // W69: an unsaved-changes dot next to the canvas size.
+                    if app.doc_dirty {
+                        ui.label(
+                            egui::RichText::new("•")
+                                .color(egui::Color32::from_rgb(230, 160, 60))
+                                .size(11.0),
+                        )
+                        .on_hover_text("Unsaved changes — Save (Ctrl+S) keeps a copy");
+                    }
                     ui.separator();
                 }
                 ui.label(
@@ -8847,6 +8860,18 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                         .color(pal_muted(ui))
                         .size(11.0),
                 );
+                // W69: right-aligned true zoom % (100% = one image pixel per
+                // screen pixel), so the magnifier/zoom has a persistent readout.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if app.sess().doc().is_some() {
+                        ui.label(
+                            egui::RichText::new(format!("{:.0}%", app.last_scale * 100.0))
+                                .color(pal_muted(ui))
+                                .size(11.0),
+                        )
+                        .on_hover_text("Zoom — Ctrl+scroll to zoom, double-click the magnifier to fit");
+                    }
+                });
             });
         });
 
@@ -8893,6 +8918,7 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
             let fit = (avail.width() / iw as f32).min(avail.height() / ih as f32);
             // Ctrl+scroll multiplies the fit scale; 1.0 keeps the old view.
             let scale = (fit * app.view_zoom).clamp(0.01, 8.0);
+            app.last_scale = scale;
             let size = vec2(iw as f32 * scale, ih as f32 * scale);
             let origin = avail.center() - size * 0.5;
             let img_rect = Rect::from_min_size(origin, size);

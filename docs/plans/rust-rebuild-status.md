@@ -2650,3 +2650,22 @@ it back; loaded image hides it. Engine suite 48/48; full ui-egui suite green (0 
 
 Recurring-loop bugs re-verified fresh again this wakeup: X hides editor to widget (app alive) + widget
 × restores; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks. No 90° flip.
+
+
+### 2026-12-17 — W69: status bar populated — true zoom % + unsaved-changes dot
+
+The status bar was sparse (dims | tool | status). Added two persistent, glanceable readouts:
+- **True zoom %** right-aligned (`last_scale × 100`, where 100% = one image pixel per screen pixel).
+  New `SnagCraftApp.last_scale` is set during canvas render (fit × view_zoom), so the magnifier/zoom
+  has a persistent readout. Tooltip: Ctrl+scroll to zoom.
+- **Unsaved-changes dot** — an amber bullet next to the canvas size, shown only while `doc_dirty`.
+  Used U+2022 (•), not U+25CF (●): the bundled kittest fonts lack ● and panic on it (same class of
+  issue as the U+2192 arrow the empty-state avoids); • renders as a clean filled dot in both live and
+  kittest. Tooltip: Save (Ctrl+S).
+
+Verified live on Bot Screen :20: blank canvas shows `1440×900 | Arrow | … | 72%`; drawing an arrow
+adds the amber • next to the size. New gate `w69_status_bar.rs` (zoom scale recorded; dot shows when
+dirty, clears when clean). Status-bar snapshots refreshed (the added readouts change the pixels).
+
+Recurring-loop bugs re-verified fresh again this wakeup: X hides editor to widget (app alive) + widget
+× restores; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks. No 90° flip.
