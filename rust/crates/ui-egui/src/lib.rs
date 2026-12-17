@@ -6797,6 +6797,41 @@ fn shape_icon(painter: &egui::Painter, rect: Rect, kind: ShapeKind, color: Color
 
 /// A painted gear (the bundled fonts carry no U+2699, so the glyph is drawn)
 /// with an explicit accessibility label the tests can query.
+/// W72: a one-click light/dark toggle in the toolbar (the Theme radio also lives
+/// in Settings, but this makes dark mode discoverable). Paints a half-filled
+/// "contrast" circle — the universal theme-toggle glyph (no font codepoints).
+fn theme_toggle_button(ui: &mut egui::Ui, dark: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+    let ink = if resp.hovered() {
+        pal_accent(ui)
+    } else {
+        pal_fg(ui)
+    };
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), pal_hover(ui));
+    }
+    let c = rect.center();
+    let r = rect.width() * 0.28;
+    let stroke = Stroke::new(1.7, ink);
+    let painter = ui.painter();
+    // Filled left half-disk (arc top→left→bottom, closed by the vertical diameter).
+    let mut half = Vec::new();
+    for i in 0..=14 {
+        let a = std::f32::consts::FRAC_PI_2 + (i as f32 / 14.0) * std::f32::consts::PI;
+        half.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+    }
+    painter.add(egui::Shape::convex_polygon(half, ink, Stroke::NONE));
+    painter.circle_stroke(c, r, stroke);
+    let label = if dark {
+        "Switch to light mode"
+    } else {
+        "Switch to dark mode"
+    };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text(label)
+}
+
 fn settings_button(ui: &mut egui::Ui) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
     let ink = if resp.hovered() {
@@ -8829,6 +8864,15 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                         app.dispatch("edit.redo", serde_json::json!({}));
                     }
                 });
+                if theme_toggle_button(ui, app.settings.theme == Theme::Dark).clicked() {
+                    let mut next = app.settings.clone();
+                    next.theme = if next.theme == Theme::Dark {
+                        Theme::Light
+                    } else {
+                        Theme::Dark
+                    };
+                    app.push_settings(next);
+                }
                 if settings_button(ui).clicked() {
                     app.settings_open = true;
                 }
@@ -9825,10 +9869,13 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
 /// icon mark, "No capture yet", the PrintScreen guidance with key chips and
 /// the auto-save note, centered on the canvas instead of a bare label.
 fn empty_state(ui: &mut egui::Ui, avail: Rect) {
-    let fg = pal_fg(ui);
-    let muted = pal_muted(ui);
-    let border = pal_border(ui);
-    let surface = pal_surface(ui);
+    // W72: the empty-state card sits on the blank WHITE document canvas, so its
+    // ink is fixed dark-on-white — NOT the theme palette (in dark mode pal_fg /
+    // pal_muted turn light and would be illegible on the white page).
+    let fg = Color32::from_rgb(32, 36, 44);
+    let muted = Color32::from_rgb(110, 117, 128);
+    let border = Color32::from_rgb(200, 204, 212);
+    let surface = Color32::from_rgb(240, 242, 245);
     let col = Rect::from_center_size(avail.center(), vec2(340.0, 200.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(col), |ui| {
         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
@@ -9867,7 +9914,7 @@ fn empty_state(ui: &mut egui::Ui, avail: Rect) {
             let mut job = egui::text::LayoutJob::default();
             #[cfg(feature = "native")]
             {
-                let chip_bg = ui.visuals().faint_bg_color;
+                let chip_bg = Color32::from_rgb(232, 235, 240);
                 let key = egui::TextFormat {
                     font_id: egui::FontId::monospace(11.5),
                     color: fg,

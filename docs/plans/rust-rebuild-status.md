@@ -2709,3 +2709,20 @@ clean live state; on a real desktop the tray icon covers restore.
 Recurring-loop bugs re-verified fresh this wakeup (after restoring show_widget): X hides editor to
 widget (app alive) + widget × restores; compact flärp horizontal 116×58 → expanded 304×60 → fold
 re-parks. No 90° flip. Full ui-egui suite green; slider snapshots refreshed.
+
+
+### 2026-12-17 — W72: one-click dark-mode toggle in the toolbar (+ empty-state dark-mode fix)
+
+A Theme Light/Dark radio already existed at the bottom of Settings, but dark mode was buried. Added a
+**one-click toggle** in the toolbar (a painted half-filled "contrast" circle, just left of the gear):
+clicking flips `settings.theme` and persists via `push_settings` (engine `settings.set`), so it applies
+live and survives restart. Tooltip + accesskit label flip between "Switch to dark mode" / "Switch to
+light mode". New gate `w72_theme_toggle.rs` (toggle → dark → back to light, persisted).
+
+**Dark-mode bug found & fixed:** the empty-state card is drawn over the blank WHITE document canvas,
+but it used the theme palette (`pal_fg`/`pal_muted`/`faint_bg_color`). In dark mode those turn light →
+light-on-white, illegible. Fixed `empty_state` to use **fixed dark-on-white ink** (and a fixed light
+key-chip background) since the canvas page is always white regardless of UI theme. Verified live: dark
+chrome (toolbar/props/status/Settings) + white document + readable dark-on-white empty-state.
+
+Full ui-egui suite green (45 binaries, 0 FAILED); toolbar + empty-state snapshots refreshed.
