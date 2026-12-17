@@ -5641,6 +5641,18 @@ fn settings_ui(
     sources: &[(String, String)],
     status: &str,
 ) {
+    // W73: put the frequently used appearance setting first instead of burying
+    // it below ten advanced groups. The toolbar toggle remains the quickest path.
+    section(ui, "Theme");
+    ui.horizontal(|ui| {
+        acts.changed |= ui
+            .radio_value(&mut next.theme, Theme::Light, "Light")
+            .changed();
+        acts.changed |= ui
+            .radio_value(&mut next.theme, Theme::Dark, "Dark")
+            .changed();
+    });
+
     section(ui, "General");
     // Tray / autostart / floating widget are desktop services; the web build
     // keeps the same settings file shape but has nothing to apply them to.
@@ -6067,16 +6079,6 @@ fn settings_ui(
         ui.label(egui::RichText::new(short).weak().size(10.5));
     }
 
-    ui.separator();
-    section(ui, "Theme");
-    ui.horizontal(|ui| {
-        acts.changed |= ui
-            .radio_value(&mut next.theme, Theme::Light, "Light")
-            .changed();
-        acts.changed |= ui
-            .radio_value(&mut next.theme, Theme::Dark, "Dark")
-            .changed();
-    });
 }
 
 /// One compact pill button (the widget paints its own chrome).

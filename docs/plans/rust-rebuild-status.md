@@ -2726,3 +2726,13 @@ key-chip background) since the canvas page is always white regardless of UI them
 chrome (toolbar/props/status/Settings) + white document + readable dark-on-white empty-state.
 
 Full ui-egui suite green (45 binaries, 0 FAILED); toolbar + empty-state snapshots refreshed.
+
+
+### 2026-12-17 — W73: Theme is the first Settings section
+
+Usability iteration: the appearance radio was buried below ten advanced Settings groups. Moved the
+existing Theme controls to the top of `settings_ui`, ahead of General; no settings logic changed and
+the toolbar dark-mode toggle remains the fastest path. Added `w73_settings_theme_first.rs`, which
+asserts Theme renders above General and that Dark still changes and persists the setting. Its snapshot
+was vision-verified: Theme first, General second, readable controls. Full ui-egui suite: 46 binaries,
+0 failed after snapshot refresh and a plain verification run.
