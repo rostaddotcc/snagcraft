@@ -6945,8 +6945,7 @@ fn size_control(
         egui::Slider::new(value, range)
             .step_by(1.0)
             .integer()
-            .suffix(" px")
-            .trailing_fill(true),
+            .suffix(" px"),
     )
     .on_hover_text(tooltip);
 }

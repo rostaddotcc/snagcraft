@@ -2690,3 +2690,22 @@ square presets. Full ui-egui suite green (44 binaries, 0 FAILED), snapshots refr
 
 Recurring-loop bugs re-verified fresh again this wakeup: X hides editor to widget (app alive) + widget
 × restores; compact flärp horizontal 116×58 → expanded 304×60 → fold re-parks. No 90° flip.
+
+
+### 2026-12-17 — W71: width slider fills conventionally (leading, not trailing)
+
+Investigated the props-rail width control. Two findings:
+- The slider **already has a persistent numeric readout** (egui's integer slider value box shows
+  "3 px"); an extra label I prototyped was redundant, so I dropped it.
+- The slider used `.trailing_fill(true)`, which fills the track from the value to the MAX (the right
+  side) — backwards from the usual convention and hard to read as "how much width". Removed it so the
+  slider fills the **leading/left** portion up to the thumb (value 3 on 1–12 → thumb ~25% from the left,
+  small blue fill, empty track to the right). Verified live: conventional and intuitive.
+
+State note: a prior widget-× test had left `show_widget=false`, which made the editor-hidden state have
+no visible widget to restore from on the bot desktop (no tray there). Re-enabled `show_widget` for a
+clean live state; on a real desktop the tray icon covers restore.
+
+Recurring-loop bugs re-verified fresh this wakeup (after restoring show_widget): X hides editor to
+widget (app alive) + widget × restores; compact flärp horizontal 116×58 → expanded 304×60 → fold
+re-parks. No 90° flip. Full ui-egui suite green; slider snapshots refreshed.
