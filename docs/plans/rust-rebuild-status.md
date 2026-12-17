@@ -2736,3 +2736,25 @@ the toolbar dark-mode toggle remains the fastest path. Added `w73_settings_theme
 asserts Theme renders above General and that Dark still changes and persists the setting. Its snapshot
 was vision-verified: Theme first, General second, readable controls. Full ui-egui suite: 46 binaries,
 0 failed after snapshot refresh and a plain verification run.
+
+
+### 2026-12-17 — W74: clearer Capture actions and tooltip coverage
+
+Usability iteration focused on basic/unclear controls and recording. Added descriptive hover text to
+Full screen, Region, Record region, Scrolling capture, Timelapse, and the expanded widget's Full /
+Region / Rec / collapse controls. Also made the Capture menu self-explanatory without hover:
+`Full screen · PrintScreen`, `Region… · Shift+PrintScreen`, `Record screen · Ctrl+Alt+V`,
+`Scrolling capture… · long page`, and `Timelapse… · interval video`.
+
+Important egui finding: `Tooltip::should_show_tooltip` deliberately suppresses tooltips while a popup
+is open in the same layer, so menu-item hover text is an accessibility description, not a visible live
+tooltip. The visible shortcut labels solve that menu case; standalone controls retain normal tooltips.
+Added `capture_menu_actions_have_helpful_tooltips` to prove hover text in kittest and vision-verified
+the new visible menu labels in `w4_capture_menu.png`.
+
+Recording check: `record.start` was exercised through the authenticated control channel. Bot Screen's
+ScreenCast portal timed out after 15 s and produced no file, while the engine recovered to
+`running: false` and returned a clear `failed` event. The portal log also contains an earlier successful
+KDE picker/PipeWire handoff, so this is an environment limitation, not evidence of an encoder defect.
+`snagcraft-recording`: 60 passed, 1 ignored. No recording engine changes were made without a reproduced
+code defect.

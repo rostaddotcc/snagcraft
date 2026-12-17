@@ -6206,20 +6206,20 @@ pub fn widget_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp, class: egui::Viewpor
                 x += width + 6.0;
                 widget_button(ui, rect, label)
             };
-            if place(ui, 50.0, "Full").clicked() {
+            if place(ui, 50.0, "Full").on_hover_text("Capture the whole screen (PrintScreen)").clicked() {
                 app.capture_full();
             }
-            if place(ui, 62.0, "Region").clicked() {
+            if place(ui, 62.0, "Region").on_hover_text("Drag to capture part of the screen").clicked() {
                 app.capture_region();
             }
-            if place(ui, 52.0, "Rec").clicked() {
+            if place(ui, 52.0, "Rec").on_hover_text("Start recording the screen (Ctrl+Alt+V)").clicked() {
                 app.start_recording(None);
             }
         }
 
         if !app.recording() {
             let fold_rect = Rect::from_min_size(pos2(pill.right() - 62.0, y), vec2(26.0, btn_h));
-            if widget_button(ui, fold_rect, "»").clicked() {
+            if widget_button(ui, fold_rect, "»").on_hover_text("Collapse the capture widget").clicked() {
                 app.widget_expanded = false;
             }
         }
@@ -7902,14 +7902,16 @@ fn capture_menu(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
         ui.menu_button(egui::RichText::new("Capture").strong().size(13.0), |ui| {
             ui.set_min_width(250.0);
             if ui
-                .add_enabled(!capturing, egui::Button::new("Full screen"))
+                .add_enabled(!capturing, egui::Button::new("Full screen  ·  PrintScreen"))
+                .on_hover_text("Capture the whole screen (PrintScreen)")
                 .clicked()
             {
                 app.capture_full();
                 ui.close();
             }
             if ui
-                .add_enabled(!capturing, egui::Button::new("Region…"))
+                .add_enabled(!capturing, egui::Button::new("Region…  ·  Shift+PrintScreen"))
+                .on_hover_text("Drag to capture part of the screen (Shift+PrintScreen)")
                 .clicked()
             {
                 app.capture_region();
@@ -7937,7 +7939,7 @@ fn capture_menu(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
             }
             ui.separator();
             if ui
-                .add_enabled(!app.recording(), egui::Button::new("Record screen"))
+                .add_enabled(!app.recording(), egui::Button::new("Record screen  ·  Ctrl+Alt+V"))
                 .on_hover_text("Ctrl+Alt+V")
                 .clicked()
             {
@@ -7946,6 +7948,7 @@ fn capture_menu(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
             }
             if ui
                 .add_enabled(!app.recording(), egui::Button::new("Record region…"))
+                .on_hover_text("Drag to record part of the screen")
                 .clicked()
             {
                 app.start_region_pick(PickPurpose::Record);
@@ -7985,7 +7988,7 @@ fn capture_menu(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 }
             });
             ui.separator();
-            if ui.button("Scrolling capture…").clicked() {
+            if ui.button("Scrolling capture…  ·  long page").on_hover_text("Capture a long page by scrolling").clicked() {
                 app.start_region_pick(PickPurpose::Scroll);
                 ui.close();
             }
@@ -8002,7 +8005,7 @@ fn capture_menu(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 app.run_ocr();
                 ui.close();
             }
-            if ui.button("Timelapse…").clicked() {
+            if ui.button("Timelapse…  ·  interval video").on_hover_text("Capture frames at an interval and assemble a video").clicked() {
                 app.timelapse.dialog_open = true;
                 ui.close();
             }

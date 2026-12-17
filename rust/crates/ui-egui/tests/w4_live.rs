@@ -173,7 +173,7 @@ fn timelapse_dialog_opens_from_the_capture_menu() {
     h.run_steps(3);
     h.get_by_label("Capture").click_accesskit();
     h.run_steps(2);
-    h.get_by_label("Timelapse…").click();
+    h.get_by_label("Timelapse…  ·  interval video").click();
     h.run_steps(2);
     assert!(
         h.state().timelapse.dialog_open,
@@ -197,19 +197,37 @@ fn capture_menu_lists_every_live_action() {
     h.get_by_label("Capture").click_accesskit();
     h.run_steps(2);
     for label in [
-        "Full screen",
-        "Region…",
-        "Record screen",
+        "Full screen  ·  PrintScreen",
+        "Region…  ·  Shift+PrintScreen",
+        "Record screen  ·  Ctrl+Alt+V",
         "Record region…",
         "Recording options",
-        "Scrolling capture…",
+        "Scrolling capture…  ·  long page",
         "Grab text (OCR)",
-        "Timelapse…",
+        "Timelapse…  ·  interval video",
         "Open upload page",
     ] {
         let _ = h.get_by_label(label);
     }
     h.snapshot("w4_capture_menu");
+}
+
+#[test]
+fn capture_menu_actions_have_helpful_tooltips() {
+    let mut h = harness(egui::vec2(1100.0, 760.0), false);
+    h.run_steps(3);
+    h.get_by_label("Capture").click_accesskit();
+    h.run_steps(2);
+
+    let full_screen = h.get_by_label("Full screen  ·  PrintScreen");
+    full_screen.hover();
+    h.run_steps(90);
+    h.get_by_label("Capture the whole screen (PrintScreen)");
+
+    let record_region = h.get_by_label("Record region…");
+    record_region.hover();
+    h.run_steps(90);
+    h.get_by_label("Drag to record part of the screen");
 }
 
 #[test]
