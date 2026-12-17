@@ -216,7 +216,9 @@ impl Default for SettingsView {
             ocr_lang: "eng".to_string(),
             interval_secs: 30,
             mic_source: None,
-            system_audio: false,
+            // W51: desktop audio is on by default — a screen recording without
+            // the system sound is almost always wrong (Snagit records audio too).
+            system_audio: true,
             hotkeys_enabled: false,
             recording_format: "mp4".to_string(),
             split_folders: false,
@@ -678,11 +680,15 @@ impl SelfTest {
     }
 }
 
-/// What a region drag is being collected for (`record.start` / `scroll.start`).
+/// What a region drag is being collected for (`record.start` / `scroll.start`
+/// / a Region screenshot).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PickPurpose {
     Record,
     Scroll,
+    /// Region screenshot: the dragged rect becomes the document (Tauri's
+    /// `runRegionCapture` — freeze, drag, load only that region).
+    Region,
 }
 
 impl PickPurpose {
@@ -691,6 +697,7 @@ impl PickPurpose {
         match self {
             Self::Record => "record",
             Self::Scroll => "scrolling capture",
+            Self::Region => "screen",
         }
     }
 }
@@ -720,7 +727,7 @@ impl RegionPick {
 /// the grab — the live app's `HIDE_SETTLE_MS` (commands.rs:41), so the window
 /// and its shadow/animation are genuinely gone from the shot.
 #[cfg(feature = "native")]
-const CAPTURE_HIDE_SETTLE: Duration = Duration::from_millis(220);
+const CAPTURE_HIDE_SETTLE: Duration = Duration::from_millis(260);
 
 /// Messages from the off-thread capture worker. `HideForGrab` lands once the
 /// countdown delay has elapsed: the UI hides its own windows (live
@@ -1031,7 +1038,20 @@ pub struct SnagCraftApp {
     /// Root context, captured each frame so settings changes can re-theme.
     main_ctx: Option<egui::Context>,
     pub widget_shown: bool,
-    widget_applied: Option<bool>,
+    /// W53: this process is the XWayland widget helper — its buttons forward
+    /// their actions to the main app instead of acting locally.
+    pub widget_remote: bool,
+    /// W55: the helper's mirror of the main app's recording state (read from the
+    /// shared widget.state file) so the widget shows the right Rec / Stop look.
+    pub remote_recording: bool,
+    /// W63: set by the desktop shell so the first frame sizes the pristine
+    /// blank canvas to the user's screen resolution. Tests leave it false.
+    pub startup_screen_canvas: bool,
+    /// W53: the floating widget lives in its own XWayland helper process (set on
+    /// Wayland sessions, where a normal window can be neither positioned nor
+    /// kept on top). The in-process widget viewport is skipped then.
+    pub widget_external: bool,
+    widget_applied: Option<(u32, u32)>,
     #[cfg(feature = "native")]
     platform: PlatformLink,
     /// Set when a settings change must be persisted by the app layer.
@@ -1077,6 +1097,9 @@ pub struct SnagCraftApp {
     pub recent: Vec<RecentItem>,
     /// Strip visible — the toolbar chip (and the strip's Hide) toggle it.
     pub film_open: bool,
+    /// W51: the built-in recording player (play a Recents video in the app).
+    #[cfg(feature = "native")]
+    pub player: Option<VideoPlayer>,
     /// W22: the recent tile whose file is the open document — the live
     /// `loadedRecentId` accent highlight (`film-item.is-active`).
     pub recent_active: Option<PathBuf>,
@@ -1232,6 +1255,10 @@ impl SnagCraftApp {
             applied_theme: None,
             main_ctx: None,
             widget_shown: false,
+            widget_remote: false,
+            remote_recording: false,
+            startup_screen_canvas: false,
+            widget_external: false,
             widget_applied: None,
             #[cfg(feature = "native")]
             platform: PlatformLink::default(),
@@ -1260,6 +1287,8 @@ impl SnagCraftApp {
             ocr_available: None,
             recent: Vec::new(),
             film_open: false,
+            #[cfg(feature = "native")]
+            player: None,
             recent_active: None,
             film_scanned: false,
             countdown: None,
@@ -1430,6 +1459,10 @@ impl SnagCraftApp {
             // Hostile input: the delay is clamped by SettingsView (<= 3600) and
             // capped again here so a corrupt file cannot park the thread forever.
             let delay = Duration::from_secs(u64::from(delay_secs.min(3_600)));
+            // W46: the worker must wake the egui loop — without a repaint the
+            // HideForGrab message sits in the channel until the next OS event
+            // (the app stayed in its own shot: a screen-of-a-screen stack).
+            let repaint = self.main_ctx.clone();
             std::thread::spawn(move || {
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
@@ -1437,15 +1470,27 @@ impl SnagCraftApp {
                 // Hide/settle/restore dance (live commands.rs:79-96): the
                 // app's own windows must not end up in their own shot.
                 let _ = tx.send(CaptureMsg::HideForGrab);
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
                 std::thread::sleep(CAPTURE_HIDE_SETTLE);
                 let result = snagcraft_capture::capture_full_blocking().map_err(|e| e.to_string());
                 let _ = tx.send(CaptureMsg::Done(result));
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
             });
         }
     }
 
     /// Capture the whole screen (toolbar widget's Full button, tray, hotkey).
     pub fn capture_full(&mut self) {
+        // W53: the floating widget lives in its own XWayland helper process on
+        // Wayland (winit cannot position or keep a Wayland window on top) — the
+        // helper forwards its clicks to us through the single-instance socket.
+        if self.widget_forward(&["--capture"]) {
+            return;
+        }
         self.last_capture = Some(CaptureKind::Full);
         self.start_capture();
     }
@@ -1465,10 +1510,70 @@ impl SnagCraftApp {
     }
 
     /// Capture and switch straight into the crop tool (Region button/hotkey).
+    /// W53: the floating widget runs in its own XWayland helper process on
+    /// Wayland (winit cannot position or keep a Wayland window on top). Its
+    /// buttons forward the action to the running app over the single-instance
+    /// socket instead of capturing locally.
+    fn widget_forward(&self, args: &[&str]) -> bool {
+        if !self.widget_remote {
+            return false;
+        }
+        let argv: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let _ = snagcraft_platform::acquire_or_forward(&argv);
+        true
+    }
+
     pub fn capture_region(&mut self) {
+        if self.widget_forward(&["--region"]) {
+            return;
+        }
         self.last_capture = Some(CaptureKind::Region);
-        self.select_tool(Tool::Crop);
-        self.start_capture();
+        // W63: region mode is the Crop tool — arm it so the toolbar/status
+        // reflect the grab (the picker process takes over the actual capture).
+        self.tool = Tool::Crop;
+        // W49: the region picker runs in a FRESH process (`--pick-region`).
+        // Under Wayland a window cannot be hidden (winit's set_visible is a
+        // no-op) nor un-minimized (set_minimized(false) is ignored), so the
+        // editor closes itself and the picker process grabs the screen BEFORE
+        // it creates any window — the freeze is a clean desktop with nothing of
+        // ours in it. The picker then becomes the editor with the region
+        // loaded (Snagit's capture → new document).
+        #[cfg(feature = "native")]
+        {
+            if self.capture_rx.is_some() || !self.capture_enabled {
+                return;
+            }
+            match std::env::current_exe() {
+                Ok(exe) => match std::process::Command::new(exe).arg("--pick-region").spawn() {
+                    Ok(_child) => {
+                        self.status = "Region picker…".into();
+                        self.redraw = true;
+                        // W60: hand over to the picker process — force the exit
+                        // so the close guard (dirty doc / hide-to-widget) does
+                        // not cancel the close and keep the instance socket.
+                        self.force_quit = true;
+                        if let Some(ctx) = self.main_ctx.clone() {
+                            // W60: target the ROOT viewport explicitly — when the
+                            // click came from the in-process widget viewport,
+                            // `send_viewport_cmd` would close the widget instead
+                            // of the editor (seen live on the bot desktop).
+                            ctx.send_viewport_cmd_to(
+                                egui::ViewportId::ROOT,
+                                ViewportCommand::Close,
+                            );
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        self.status = format!("Could not start the region picker: {err}");
+                    }
+                },
+                Err(err) => {
+                    self.status = format!("Could not locate the SnagCraft binary: {err}");
+                }
+            }
+        }
+        self.start_region_pick(PickPurpose::Region);
     }
 
     /// W25: Capture → "Choose screen…". Query the connected outputs; where the
@@ -1506,13 +1611,20 @@ impl SnagCraftApp {
         self.last_capture = Some(CaptureKind::Full);
         let (tx, rx) = mpsc::channel();
         self.capture_rx = Some(rx);
+        let repaint = self.main_ctx.clone();
         self.status = "Capturing the selected monitor…".into();
         self.redraw = true;
         std::thread::spawn(move || {
             let _ = tx.send(CaptureMsg::HideForGrab);
+            if let Some(ctx) = &repaint {
+                ctx.request_repaint();
+            }
             std::thread::sleep(CAPTURE_HIDE_SETTLE);
             let result = snagcraft_capture::capture_monitor_index(index).map_err(|e| e.to_string());
             let _ = tx.send(CaptureMsg::Done(result));
+            if let Some(ctx) = &repaint {
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -1546,6 +1658,7 @@ impl SnagCraftApp {
             }
             let (tx, rx) = mpsc::channel();
             self.capture_rx = Some(rx);
+            let repaint = self.main_ctx.clone();
             self.last_capture = Some(CaptureKind::Full);
             self.status = if window {
                 "Pick a window to capture…".into()
@@ -1555,6 +1668,9 @@ impl SnagCraftApp {
             self.redraw = true;
             std::thread::spawn(move || {
                 let _ = tx.send(CaptureMsg::HideForGrab);
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
                 std::thread::sleep(CAPTURE_HIDE_SETTLE);
                 let result = if window {
                     snagcraft_capture::capture_window_blocking()
@@ -1563,6 +1679,9 @@ impl SnagCraftApp {
                 }
                 .map_err(|e| e.to_string());
                 let _ = tx.send(CaptureMsg::Done(result));
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
             });
         }
     }
@@ -1657,19 +1776,21 @@ impl SnagCraftApp {
     #[cfg(feature = "native")]
     fn hide_app_windows(&mut self, ctx: &egui::Context) {
         self.hidden = true;
+        // X11/Windows/macOS hide; on Wayland winit's set_visible is a no-op and
+        // minimizing cannot be undone (xdg-shell has no unminimize), so the
+        // window simply stays — the region flow avoids needing a hide at all
+        // by using the system picker (W48).
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         if self.widget_shown {
             ctx.send_viewport_cmd_to(widget_viewport_id(), ViewportCommand::Visible(false));
         }
         ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-        ctx.request_repaint_after(Duration::from_millis(250));
+        ctx.request_repaint_after(Duration::from_millis(120));
     }
 
     #[cfg(feature = "native")]
     fn restore_app_windows(&mut self, ctx: &egui::Context) {
-        self.hidden = false;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.show_main(ctx);
         if self.widget_shown && self.settings.show_widget {
             ctx.send_viewport_cmd_to(widget_viewport_id(), ViewportCommand::Visible(true));
         }
@@ -2379,9 +2500,215 @@ impl SnagCraftApp {
         }
     }
 
-    /// W28: drain finished video thumbnails, load their textures and set the
-    /// recent tiles. A `None` surface (ffmpeg absent/unreadable) leaves the film
-    /// placeholder. Called from the frame loop alongside the other workers.
+    /// W51: pull the newest decoded frame into the player texture and notice
+    /// the end of the stream.
+    #[cfg(feature = "native")]
+    pub fn poll_player(&mut self, ctx: &egui::Context) {
+        let Some(player) = &mut self.player else { return };
+        if player.error.is_some() {
+            return;
+        }
+        let mut latest = None;
+        if let Some(rx) = &player.frames {
+            while let Ok(frame) = rx.try_recv() {
+                latest = Some(frame);
+            }
+        }
+        if let Some(frame) = latest {
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [frame.width() as usize, frame.height() as usize],
+                frame.as_raw(),
+            );
+            match &mut player.tex {
+                Some(tex) => tex.set(color, egui::TextureOptions::LINEAR),
+                None => {
+                    player.tex = Some(ctx.load_texture(
+                        "player-frame",
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            self.redraw = true;
+        }
+        if player.playing {
+            let ended = player
+                .frames
+                .as_ref()
+                .map(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)))
+                .unwrap_or(true)
+                || player.position() >= player.duration + 0.25;
+            if ended {
+                player.finish();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(15));
+            }
+        }
+    }
+
+    /// W51: the player window — the recording, a seekable progress bar and
+    /// Play/Pause; Esc or Close stops playback.
+    #[cfg(feature = "native")]
+    pub fn player_window(&mut self, ctx: &egui::Context) {
+        if self.player.is_none() {
+            return;
+        }
+        let mut close = false;
+        let mut toggle = false;
+        let mut seek: Option<f64> = None;
+        if let Some(player) = &mut self.player {
+            let title = format!("Recording: {}", player.name);
+            egui::Window::new(title)
+                .id(egui::Id::new("snagcraft-player"))
+                .collapsible(false)
+                .resizable(true)
+                .default_width(760.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    if let Some(err) = &player.error {
+                        ui.label(egui::RichText::new(err).color(WIDGET_RED));
+                        return;
+                    }
+                    let max_w = 720.0_f32.min(ui.available_width().max(320.0));
+                    let scale = (max_w / player.w as f32).min(1.0);
+                    let size = vec2(
+                        (player.w as f32 * scale).round(),
+                        (player.h as f32 * scale).round(),
+                    );
+                    match &player.tex {
+                        Some(tex) => {
+                            ui.add(
+                                egui::Image::from_texture((tex.id(), size))
+                                    .fit_to_exact_size(size),
+                            );
+                        }
+                        None => {
+                            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::same(6),
+                                ui.visuals().extreme_bg_color,
+                            );
+                            ui.painter().text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                "Decoding...",
+                                FontId::proportional(13.0),
+                                pal_muted(ui),
+                            );
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let total = player.duration.max(0.001);
+                    let pos = player.position().min(total);
+                    let (bar, bar_resp) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), 18.0),
+                        Sense::click_and_drag(),
+                    );
+                    if (bar_resp.clicked() || bar_resp.dragged())
+                        && let Some(p) = bar_resp.interact_pointer_pos()
+                    {
+                        let frac = ((p.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+                        seek = Some(f64::from(frac) * total);
+                    }
+                    let accent = pal_accent(ui);
+                    let track = Rect::from_min_max(
+                        pos2(bar.left(), bar.center().y - 3.0),
+                        pos2(bar.right(), bar.center().y + 3.0),
+                    );
+                    ui.painter()
+                        .rect_filled(track, CornerRadius::same(3), pal_border(ui));
+                    let played = Rect::from_min_max(
+                        track.min,
+                        pos2(track.left() + track.width() * (pos / total) as f32, track.max.y),
+                    );
+                    ui.painter().rect_filled(played, CornerRadius::same(3), accent);
+                    ui.painter()
+                        .circle_filled(pos2(played.right(), bar.center().y), 5.0, accent);
+                    ui.horizontal(|ui| {
+                        let at_end = pos >= total - 0.08;
+                        let label = if player.playing {
+                            "Pause"
+                        } else if at_end {
+                            "Replay"
+                        } else {
+                            "Play"
+                        };
+                        if ui.button(label).clicked() {
+                            toggle = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}:{:02} / {}:{:02}",
+                                (pos / 60.0) as u32,
+                                (pos % 60.0) as u32,
+                                (total / 60.0) as u32,
+                                (total % 60.0) as u32
+                            ))
+                            .size(11.5)
+                            .color(pal_muted(ui)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+        }
+        let was_playing = self.player.as_ref().is_some_and(|p| p.playing);
+        if let Some(sec) = seek {
+            if let Some(player) = &mut self.player {
+                player.seek_to(ctx, sec);
+            }
+        } else if toggle {
+            if let Some(player) = &mut self.player {
+                if player.playing {
+                    player.pause();
+                } else {
+                    let at = if player.position() >= player.duration - 0.08 {
+                        0.0
+                    } else {
+                        player.position()
+                    };
+                    player.play_from(ctx, at);
+                }
+            }
+        } else if close || (was_playing && ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+            close = true;
+        }
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if let Some(player) = &mut self.player {
+                player.finish();
+            }
+            self.player = None;
+            self.redraw = true;
+        }
+    }
+
+    /// W51: open a recording in the built-in player — ffmpeg streams frames
+    /// (rawvideo → Surface → texture) and ffplay plays the audio track, so a
+    /// Recents clip is watchable inside SnagCraft instead of bouncing to an
+    /// external app.
+    #[cfg(feature = "native")]
+    pub fn open_player(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let Some((w, h, duration)) = player_probe(&path) else {
+            self.status = format!("Cannot read {} as a video", path.display());
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut player = VideoPlayer::new(path.clone(), name, w, h, duration);
+        player.play_from(ctx, 0.0);
+        self.player = Some(player);
+        self.status = format!("Playing {}", path.display());
+        self.redraw = true;
+    }
+
+    /// W51: pull the newest decoded frame into the player texture and notice
+    /// the end of the stream.
     #[cfg(feature = "native")]
     pub fn poll_video_thumbs(&mut self, ctx: &egui::Context) {
         let mut done = Vec::new();
@@ -2560,11 +2887,14 @@ impl SnagCraftApp {
 
     /// True while a take is starting or rolling (the widget's stop square).
     pub fn recording(&self) -> bool {
-        self.rec.armed || self.rec.active
+        self.rec.armed || self.rec.active || self.remote_recording
     }
 
     /// `record.start` — whole screen, or the region the picker collected.
     pub fn start_recording(&mut self, region: Option<GRect>) {
+        if self.widget_forward(&["--record"]) {
+            return;
+        }
         if self.recording() {
             return;
         }
@@ -2635,6 +2965,9 @@ impl SnagCraftApp {
 
     /// `record.stop` — the encoder finalises and reports `stopped`.
     pub fn stop_recording(&mut self) {
+        if self.widget_forward(&["--stop-record"]) {
+            return;
+        }
         // W34: during the starting phase the OS picker owns the take — there
         // is nothing to finalise yet, so say so instead of "Finishing…".
         if self.rec.armed && !self.rec.active {
@@ -2728,11 +3061,21 @@ impl SnagCraftApp {
             // W30: hide the app's own windows for the freeze grab — live's
             // runRegionCapture/runScrollingCapture grab through
             // capture_screenshot, which hides them (app.ts:2548, 2732).
+            // W47b: NOT fullscreen yet — poll_pick sends Fullscreen(true) once
+            // the freeze has landed, so the grab can never see our own window.
             self.hide_for_pick();
+            // W47b: wake the egui loop when the freeze lands — the worker only
+            // posts to the channel, and an idle egui frame loop waits for OS
+            // events, so the overlay sat on "Capturing the screen…" until the
+            // mouse moved.
+            let repaint = self.main_ctx.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(CAPTURE_HIDE_SETTLE);
                 let _ =
                     tx.send(snagcraft_capture::capture_full_blocking().map_err(|e| e.to_string()));
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
             });
         }
         #[cfg(not(feature = "native"))]
@@ -2766,16 +3109,31 @@ impl SnagCraftApp {
         match rx.try_recv() {
             Ok(Ok(surface)) => {
                 self.pick_rx = None;
+                // W47b: go fullscreen only NOW, when the freeze is in hand.
+                // Going fullscreen before the grab put our own (empty, black)
+                // window on the screen, and the portal captured that instead of
+                // the desktop — the "black screen" overlay.
+                if self.pick.is_some() {
+                    if let Some(ctx) = self.main_ctx.clone() {
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                    }
+                }
                 self.restore_after_pick();
                 if let Some(pick) = &mut self.pick {
                     pick.surface = Some(surface);
                 }
-                self.status = "Drag a rectangle over the frozen screen, then press Enter.".into();
+                self.status =
+                    "Drag to select a region of the screen — release or Enter confirms, Esc cancels."
+                        .into();
+                if let Some(ctx) = self.main_ctx.clone() {
+                    ctx.request_repaint();
+                }
             }
             Ok(Err(err)) => {
                 self.pick_rx = None;
                 self.restore_after_pick();
                 self.pick = None;
+                self.end_pick_overlay();
                 self.status = format!("Region pick failed: {err}");
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -2783,6 +3141,7 @@ impl SnagCraftApp {
                 self.pick_rx = None;
                 self.restore_after_pick();
                 self.pick = None;
+                self.end_pick_overlay();
                 self.status = "Region capture thread ended unexpectedly.".into();
             }
         }
@@ -2851,15 +3210,63 @@ impl SnagCraftApp {
             return;
         };
         self.pick_rx = None;
+        self.end_pick_overlay();
         match pick.purpose {
             PickPurpose::Record => self.start_recording(Some(rect)),
             PickPurpose::Scroll => self.start_scrolling(rect),
+            PickPurpose::Region => self.finish_region_pick(pick.surface, rect),
         }
+    }
+
+    /// W47: leave the full-screen picker overlay — back to the windowed editor.
+    pub fn end_pick_overlay(&mut self) {
+        #[cfg(feature = "native")]
+        if let Some(ctx) = self.main_ctx.clone() {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            ctx.request_repaint();
+        }
+    }
+
+    /// Region screenshot done: crop the frozen screen to the dragged rect and
+    /// load ONLY that as the document — the Tauri `runRegionCapture` outcome
+    /// (auto-save copy, Recent entry, no full-screen shot left in the canvas).
+    fn finish_region_pick(&mut self, surface: Option<Surface>, rect: GRect) {
+        let Some(surface) = surface else {
+            self.status = "The screen freeze is not ready yet — try again.".into();
+            return;
+        };
+        let doc = snagcraft_doc::Document::new(surface);
+        let Some(cropped) = doc.crop(rect) else {
+            self.status = "That region is outside the screen image — drag again.".into();
+            return;
+        };
+        let flat: Surface = (*cropped.base).clone();
+        let (w, h) = flat.dimensions();
+        let autosaved = self.autosave_capture(&flat);
+        if let Ok(Some(path)) = &autosaved {
+            self.push_recent(path.clone());
+        }
+        self.recent_active = autosaved.as_ref().ok().and_then(|p| p.clone());
+        self.sess().load_surface(flat);
+        self.doc_dirty = false;
+        self.selected = None;
+        self.status = match autosaved {
+            Ok(Some(path)) => format!(
+                "Captured region {w}×{h} — auto-saved to {} — annotate away.",
+                path.display()
+            ),
+            Ok(None) => format!("Captured region {w}×{h} — auto-save is off, not saved to disk."),
+            Err(err) => format!(
+                "Captured region {w}×{h} — kept in the editor — auto-save failed: {err}"
+            ),
+        };
+        self.redraw = true;
     }
 
     pub fn cancel_region_pick(&mut self) {
         if self.pick.take().is_some() {
             self.pick_rx = None;
+            self.end_pick_overlay();
             self.status = "Region pick cancelled.".into();
         }
     }
@@ -4430,8 +4837,18 @@ impl Default for SnagCraftApp {
 // --------------------------------------------------------- W3b: shell plumbing
 
 /// Widget geometry (`windows.rs:205-213`): the outer window, then the folded tab.
+/// W50: the compact tab now carries the two actions everyone reaches for
+/// (Screenshot + Record) under an expander chevron, so it is taller.
 pub const WIDGET_EXPANDED_SIZE: (f32, f32) = (304.0, 60.0);
-pub const WIDGET_FOLDED_SIZE: (f32, f32) = (58.0, 74.0);
+/// W62: the compact tab is HORIZONTAL like the expanded bar — unfolding only
+/// grows the width, it no longer flips the tab 90° (vertical → horizontal).
+pub const WIDGET_FOLDED_SIZE: (f32, f32) = (116.0, 58.0);
+
+/// W62: true on a Wayland session, where winit cannot unmap (`Visible(false)`)
+/// or unminimize a window — hide/show must use minimize + activation instead.
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
 /// Live red dot on the widget.
 const WIDGET_RED: Color32 = Color32::from_rgb(214, 40, 40);
 /// W24: the live `--danger` (style.css:140/185) — destructive-action ink.
@@ -4576,10 +4993,7 @@ impl SnagCraftApp {
         for event in tray_events {
             match event {
                 TrayEvent::Show => {
-                    self.hidden = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    ctx.request_repaint();
+                    self.show_main(ctx);
                 }
                 TrayEvent::Capture => self.capture_full(),
                 TrayEvent::ToggleWidget => self.toggle_widget(ctx),
@@ -4687,12 +5101,27 @@ impl SnagCraftApp {
         self.status = format!("Reading {name}…");
     }
 
+    /// Give the app its egui context before the first frame. Launch-arg captures
+    /// (`--capture`, `--region`) run from `main()` before eframe starts, and
+    /// hiding the window for the grab needs a Context.
+    pub fn prime_context(&mut self, ctx: &egui::Context) {
+        self.main_ctx = Some(ctx.clone());
+    }
+
     /// CLI / forwarded argv: `--capture`, `--region`, and image paths.
     pub fn handle_launch_args(&mut self, args: &[String]) {
         for arg in args {
             match arg.as_str() {
                 "--capture" => self.capture_full(),
                 "--region" => self.capture_region(),
+                "--record" => self.start_recording(None),
+                "--stop-record" => self.stop_recording(),
+                "--pause-record" => self.toggle_record_pause(),
+                "--hide-widget" => {
+                    let mut next = self.settings.clone();
+                    next.show_widget = false;
+                    self.push_settings(next);
+                }
                 other if other.starts_with('-') => {}
                 other => {
                     let lower = other.to_ascii_lowercase();
@@ -4786,11 +5215,40 @@ impl SnagCraftApp {
     /// `App::ui` for a hidden root, so [`Self::logic`] takes over the pumping.
     fn hide_main(&mut self, ctx: &egui::Context) {
         self.hidden = true;
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        // W62: winit's `Visible(false)` is a no-op on Wayland, so the X button
+        // looked dead there. Minimize instead (the one hide lever Wayland has);
+        // `show_main` asks the compositor to activate it again. Target the ROOT
+        // viewport explicitly — this can be called from the widget child
+        // viewport, where a bare `send_viewport_cmd` would hit the widget.
+        let cmd = if wayland_session() {
+            ViewportCommand::Minimized(true)
+        } else {
+            ViewportCommand::Visible(false)
+        };
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, cmd);
         // One full pass while hidden, so the widget viewport (when it is the
         // thing keeping the app reachable) is still requested.
         ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// W62: bring the main window back. Wayland cannot unminimize through
+    /// winit, so also send an activation request (xdg_activation) — KWin
+    /// restores and focuses a minimized window when it is activated. Commands
+    /// target the ROOT viewport so this works even when called from the widget
+    /// child viewport (the widget's × restores a hidden editor).
+    fn show_main(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(true));
+        if wayland_session() {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+            );
+        }
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     /// eframe runs this instead of [`app_ui`] while the window is hidden: no
@@ -5039,6 +5497,12 @@ impl SnagCraftApp {
 
     #[cfg(feature = "native")]
     fn floating_widget(&mut self, ctx: &egui::Context) {
+        // W53: on Wayland the floating widget is a separate XWayland helper
+        // process (winit cannot position a Wayland window or keep it on top);
+        // this in-process viewport is for X11/Windows/macOS only.
+        if self.widget_external {
+            return;
+        }
         if !self.settings.show_widget {
             if self.widget_shown {
                 ctx.send_viewport_cmd_to(widget_viewport_id(), ViewportCommand::Close);
@@ -5051,16 +5515,39 @@ impl SnagCraftApp {
         } else {
             WIDGET_FOLDED_SIZE
         };
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    w,
+                    h,
+                    expanded = self.widget_expanded,
+                    "floating widget viewport requested"
+                );
+            }
+        }
         let builder = ViewportBuilder::default()
             .with_title("SnagCraft widget")
             .with_transparent(true)
             .with_decorations(false)
-            .with_resizable(false)
             .with_inner_size([w, h]);
+        let was_shown = self.widget_shown;
         ctx.show_viewport_immediate(widget_viewport_id(), builder, |ui, class| {
             widget_ui(ui, self, class);
         });
         self.widget_shown = true;
+        // W52: Wayland has no always-on-top (and no positioning) for regular
+        // windows — winit's set_window_level/outer_position are no-ops there, so
+        // KWin stacked the freshly created widget behind the active window.
+        // An activation request (xdg_activation) is the one lever winit has to
+        // get it on top; ask once when the widget appears.
+        if !was_shown {
+            ctx.send_viewport_cmd_to(
+                widget_viewport_id(),
+                ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+            );
+        }
     }
 
     /// Web: a browser tab cannot host a second transparent always-on-top
@@ -5628,8 +6115,29 @@ fn stop_square_button(ui: &mut egui::Ui, rect: Rect) -> Response {
 pub fn widget_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp, class: egui::ViewportClass) {
     let ctx = ui.ctx().clone();
     let full = ui.max_rect();
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                w = full.width(),
+                h = full.height(),
+                immediate = matches!(class, egui::ViewportClass::Immediate),
+                "widget_ui painted"
+            );
+        }
+    }
     let pill = full.shrink(4.0);
-    let radius = CornerRadius::same(if app.widget_expanded { 24 } else { 14 });
+    // W50/W58: fold/unfold is animated — `e` runs 0 (compact tab) → 1
+    // (expanded pill) over 0.45 s with a smoothstep (slower + softer per the
+    // loop's flärp brief); the window size follows it below.
+    let t = ctx.animate_value_with_time(
+        ui.id().with("widget-fold"),
+        if app.widget_expanded { 1.0 } else { 0.0 },
+        0.45,
+    );
+    let e = t * t * (3.0 - 2.0 * t);
+    let radius = CornerRadius::same((14.0 + 10.0 * e).round() as u8);
     let painter = ui.painter().clone();
     painter.rect_filled(pill, radius, WIDGET_BG);
     painter.rect_stroke(
@@ -5660,16 +6168,21 @@ pub fn widget_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp, class: egui::Viewpor
             // W34: stop/pause only once the take is LIVE — during the
             // starting phase the OS picker owns it (live hides the pill
             // until active).
-            if app.rec.active {
+            if app.rec.active || app.remote_recording {
                 let square = btn_h.clamp(20.0, 26.0);
                 let stop_rect = Rect::from_min_size(pos2(x, y), vec2(square, square));
                 if stop_square_button(ui, stop_rect).clicked() {
                     app.stop_recording();
                 }
-                let pause_rect = Rect::from_min_size(pos2(x + square + 6.0, y), vec2(58.0, btn_h));
-                let toggle = if app.rec.paused { "Resume" } else { "Pause" };
-                if widget_button(ui, pause_rect, toggle).clicked() {
-                    app.toggle_record_pause();
+                if app.rec.active {
+                    // W55: pause needs the local engine handle (the helper only
+                    // sees the forwarded state, so it offers Stop alone).
+                    let pause_rect =
+                        Rect::from_min_size(pos2(x + square + 6.0, y), vec2(58.0, btn_h));
+                    let toggle = if app.rec.paused { "Resume" } else { "Pause" };
+                    if widget_button(ui, pause_rect, toggle).clicked() {
+                        app.toggle_record_pause();
+                    }
                 }
             } else {
                 painter.text(
@@ -5714,49 +6227,116 @@ pub fn widget_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp, class: egui::Viewpor
             )
             .on_hover_text("Hide the widget");
         if close.clicked() {
-            let mut next = app.settings.clone();
-            next.show_widget = false;
-            app.push_settings(next);
-            // Never strand the app: if the main window is hidden, closing the
-            // widget restores it (the widget was the way back).
-            if app.hidden {
-                app.hidden = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            // W53: the helper widget asks the main app to hide it (the setting
+            // lives there); the in-process widget hides itself.
+            if app.widget_remote {
+                let _ = snagcraft_platform::acquire_or_forward(&["--hide-widget".to_string()]);
+            } else {
+                let mut next = app.settings.clone();
+                next.show_widget = false;
+                app.push_settings(next);
+                // Never strand the app: if the main window is hidden, closing the
+                // widget restores it (the widget was the way back).
+                if app.hidden {
+                    app.show_main(&ctx);
+                }
             }
         }
     } else {
-        // Folded tab: wordmark, live dot, expand chevron — laid out against the
-        // rect we actually got, so a host that hands us a shorter/wider area
-        // (embedded viewports do) still stacks cleanly instead of colliding.
-        let chevron_h = (pill.height() * 0.26).clamp(14.0, 20.0);
-        painter.text(
-            pos2(pill.center().x, pill.top() + chevron_h * 0.75),
-            Align2::CENTER_CENTER,
-            "S",
-            FontId::proportional((pill.width() * 0.30).clamp(12.0, 16.0)),
-            Color32::from_rgb(235, 238, 245),
-        );
-        painter.circle_filled(
-            pos2(pill.center().x, pill.center().y + 2.0),
-            (pill.width() * 0.09).clamp(3.5, 5.0),
-            WIDGET_RED,
-        );
-        let chevron = Rect::from_center_size(
-            pos2(pill.center().x, pill.bottom() - chevron_h * 0.5 - 3.0),
-            vec2((pill.width() * 0.62).clamp(20.0, 30.0), chevron_h),
-        );
+        // W62 compact tab: one horizontal row — chevron + Screenshot + Record —
+        // same orientation as the expanded bar, so nothing flips on unfold.
+        let cy = pill.center().y;
+        let chev_w = 22.0;
+        let btn = 34.0;
+        let gap = 6.0;
+        let total = chev_w + gap + btn + gap + btn;
+        let mut x = pill.center().x - total * 0.5;
+
+        let chevron = Rect::from_min_size(pos2(x, cy - 9.0), vec2(chev_w, 18.0));
         let expand = ui
-            .put(
-                chevron,
-                egui::Button::new(egui::RichText::new("»").size(13.0).color(Color32::WHITE))
-                    .fill(Color32::from_rgb(46, 51, 61))
-                    .corner_radius(CornerRadius::same(8)),
-            )
+            .interact(chevron, ui.scope_id().with("widget-expand"), Sense::click())
             .on_hover_text("Open the capture widget");
-        if expand.clicked() || (drag.clicked() && !drag.dragged()) {
+        let chev_color = if expand.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(170, 178, 192)
+        };
+        // Points left («): the bar grows leftward when it opens.
+        painter.add(Shape::line(
+            vec![
+                pos2(chevron.right() - 5.0, chevron.top() + 3.0),
+                pos2(chevron.left() + 5.0, chevron.center().y),
+                pos2(chevron.right() - 5.0, chevron.bottom() - 3.0),
+            ],
+            Stroke::new(2.0, chev_color),
+        ));
+        if expand.clicked() {
             app.widget_expanded = true;
         }
+        x += chev_w + gap;
+
+        let shot_rect = Rect::from_min_size(pos2(x, cy - btn * 0.5), vec2(btn, btn));
+        let shot = ui
+            .interact(shot_rect, ui.scope_id().with("widget-shot"), Sense::click())
+            .on_hover_text("Screenshot the whole screen (Print)");
+        let base = if shot.hovered() {
+            Color32::from_rgb(64, 70, 84)
+        } else {
+            Color32::from_rgb(46, 51, 61)
+        };
+        painter.rect_filled(shot_rect, CornerRadius::same(9), base);
+        // Camera glyph: body outline + lens + viewfinder bump.
+        let g = shot_rect.center();
+        let ink = Color32::from_rgb(232, 236, 244);
+        let body = Rect::from_center_size(pos2(g.x, g.y + 1.5), vec2(18.0, 12.5));
+        painter.rect_stroke(
+            body,
+            CornerRadius::same(3),
+            Stroke::new(1.6, ink),
+            StrokeKind::Inside,
+        );
+        painter.circle_stroke(pos2(g.x, g.y + 1.5), 3.6, Stroke::new(1.5, ink));
+        painter.rect_filled(
+            Rect::from_center_size(pos2(g.x, body.top() + 0.5), vec2(6.0, 3.0)),
+            CornerRadius::same(1),
+            ink,
+        );
+        if shot.clicked() {
+            app.capture_full();
+        }
+        x += btn + gap;
+
+        let rec_rect = Rect::from_min_size(pos2(x, cy - btn * 0.5), vec2(btn, btn));
+        let rec = ui
+            .interact(rec_rect, ui.scope_id().with("widget-rec"), Sense::click())
+            .on_hover_text("Record the screen (V to stop)");
+        let base = if rec.hovered() {
+            Color32::from_rgb(78, 52, 58)
+        } else {
+            Color32::from_rgb(46, 51, 61)
+        };
+        painter.rect_filled(rec_rect, CornerRadius::same(9), base);
+        painter.circle_filled(
+            rec_rect.center(),
+            if app.recording() { 4.5 } else { 6.5 },
+            WIDGET_RED,
+        );
+        if app.recording() {
+            painter.rect_stroke(
+                rec_rect,
+                CornerRadius::same(9),
+                Stroke::new(1.4, WIDGET_RED),
+                StrokeKind::Inside,
+            );
+        }
+        if rec.clicked() {
+            if app.recording() {
+                app.stop_recording();
+            } else {
+                app.start_recording(None);
+            }
+        }
+
         // Enter / Space expand the tab (a11y).
         if ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)) {
             app.widget_expanded = true;
@@ -5776,23 +6356,42 @@ pub fn widget_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp, class: egui::Viewpor
         }
     }
 
-    // Park top-right and resize only when the state actually changed, and only
-    // for a viewport we actually own.
-    if class == egui::ViewportClass::Immediate && app.widget_applied != Some(app.widget_expanded) {
-        let (w, h) = if app.widget_expanded {
-            WIDGET_EXPANDED_SIZE
-        } else {
-            WIDGET_FOLDED_SIZE
-        };
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w, h)));
-        if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
-                (monitor.x - w - 16.0).max(0.0),
-                16.0,
-            )));
+    // W50: the window follows the fold animation — while the eased factor `e`
+    // changes, the viewport is resized (and re-parked top-right once settled),
+    // so the tab visibly unfolds into the pill instead of snapping.
+    if class == egui::ViewportClass::Immediate {
+        let (fw, fh) = WIDGET_FOLDED_SIZE;
+        let (ew, eh) = WIDGET_EXPANDED_SIZE;
+        let w = (fw + (ew - fw) * e).round();
+        let h = (fh + (eh - fh) * e).round();
+        let size = (w as u32, h as u32);
+        if app.widget_applied != Some(size) {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w, h)));
+            // W57: re-park once the animation reaches the settled size; the old
+            // condition compared the PREVIOUS size to the target, so folding
+            // left the tab at the expanded pill's left edge.
+            if size == size_of_target(&app) {
+                if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
+                        (monitor.x - w - 16.0).max(0.0),
+                        16.0,
+                    )));
+                }
+            }
+            app.widget_applied = Some(size);
         }
-        app.widget_applied = Some(app.widget_expanded);
     }
+}
+
+/// The settled (fully folded or fully expanded) size — used to re-park the
+/// widget at the top-right when the animation ends.
+fn size_of_target(app: &SnagCraftApp) -> (u32, u32) {
+    let (w, h) = if app.widget_expanded {
+        WIDGET_EXPANDED_SIZE
+    } else {
+        WIDGET_FOLDED_SIZE
+    };
+    (w as u32, h as u32)
 }
 
 /// Gradient + checker + white plate + dark disc: a base with detail for demos.
@@ -5928,6 +6527,8 @@ pub fn apply_theme(ctx: &egui::Context, theme: Theme) {
         ctx.style_mut_of(t, |style| {
             style.spacing.scroll.dormant_handle_opacity = 0.45;
             style.spacing.scroll.dormant_background_opacity = 0.12;
+            // W50: slower, softer transitions everywhere (egui's default is 1/12 s).
+            style.animation_time = 0.26;
         });
     }
 }
@@ -5935,19 +6536,33 @@ pub fn apply_theme(ctx: &egui::Context, theme: Theme) {
 // ------------------------------------------------------------------ painting
 
 fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
+    // W54: one optical grid and one stroke weight for every glyph — the old
+    // mix of 1.2–3.0 px strokes and tiny shapes read as fuzzy at 28 px, and
+    // Blur/Bucket/Brush/Spotlight/Highlighter were hard to tell apart.
     let c = rect.center();
-    let s = rect.width() * 0.30;
-    let stroke = Stroke::new(1.8, color);
+    let s = rect.width() * 0.29;
+    let stroke = Stroke::new(1.7, color);
+    let soft = color.linear_multiply(0.45);
     match tool {
         Tool::Select => {
-            let tip = pos2(c.x - s * 0.55, c.y - s * 0.75);
-            let a = pos2(tip.x, tip.y + s * 1.5);
-            let b = pos2(tip.x + s * 0.55, tip.y + s * 1.05);
-            let d = pos2(tip.x + s * 1.05, tip.y + s * 0.85);
-            painter.line_segment([tip, a], stroke);
-            painter.line_segment([tip, d], stroke);
-            painter.line_segment([a, b], stroke);
-            painter.line_segment([b, d], stroke);
+            // Filled pointer: triangle head + short stem.
+            let tip = pos2(c.x - s * 0.6, c.y - s * 0.85);
+            painter.add(Shape::convex_polygon(
+                vec![
+                    tip,
+                    pos2(tip.x + s * 1.15, tip.y + s * 0.9),
+                    pos2(tip.x + s * 0.42, tip.y + s * 1.2),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment(
+                [
+                    pos2(tip.x + s * 0.52, tip.y + s * 1.12),
+                    pos2(tip.x + s * 0.98, tip.y + s * 1.72),
+                ],
+                Stroke::new(2.2, color),
+            );
         }
         Tool::Crop => {
             // Four corner marks framing the shot.
@@ -5965,11 +6580,18 @@ fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
             }
         }
         Tool::Arrow => {
-            let from = pos2(c.x - s * 0.8, c.y + s * 0.8);
-            let to = pos2(c.x + s * 0.7, c.y - s * 0.7);
+            let from = pos2(c.x - s * 0.85, c.y + s * 0.85);
+            let to = pos2(c.x + s * 0.78, c.y - s * 0.78);
             painter.line_segment([from, to], stroke);
-            painter.line_segment([to, pos2(to.x - s * 0.7, to.y)], stroke);
-            painter.line_segment([to, pos2(to.x, to.y + s * 0.7)], stroke);
+            // Filled head: an outline V read as a thin "7" at 16 px.
+            let dir = (to - from).normalized();
+            let n = vec2(-dir.y, dir.x);
+            let base = to - dir * (s * 0.7);
+            painter.add(Shape::convex_polygon(
+                vec![to, base + n * (s * 0.4), base - n * (s * 0.4)],
+                color,
+                Stroke::NONE,
+            ));
         }
         Tool::Text => {
             painter.line_segment(
@@ -5990,79 +6612,89 @@ fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
             );
         }
         Tool::Blur => {
-            painter.circle_filled(pos2(c.x, c.y + s * 0.15), s * 0.55, color);
-            painter.circle_stroke(
-                pos2(c.x, c.y + s * 0.15),
-                s * 0.95,
-                Stroke::new(1.2, color.linear_multiply(0.5)),
-            );
-        }
-        Tool::Bucket => {
-            // Tilted bucket body + a falling drop.
-            let body =
-                Rect::from_center_size(pos2(c.x - s * 0.1, c.y + s * 0.35), vec2(s * 1.3, s));
-            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            // Sharp line dissolving into dashes and dots — reads as "blur"
+            // (the old ring + dot looked like a target/radio button).
+            let x0 = c.x - s * 0.85;
+            let x1 = c.x + s * 0.85;
             painter.line_segment(
-                [
-                    pos2(body.left() + 2.0, body.top() + 2.0),
-                    pos2(c.x - s * 1.0, c.y - s * 0.95),
-                ],
+                [pos2(x0, c.y - s * 0.6), pos2(x1, c.y - s * 0.6)],
                 stroke,
             );
-            painter.circle_filled(pos2(c.x + s * 0.85, c.y - s * 0.5), 2.0, color);
+            for i in 0..3 {
+                let seg = (x1 - x0 - 2.0 * s * 0.22) / 3.0;
+                let sx = x0 + i as f32 * (seg + s * 0.22);
+                painter.line_segment(
+                    [pos2(sx, c.y), pos2(sx + seg, c.y)],
+                    Stroke::new(1.7, color.linear_multiply(0.7)),
+                );
+            }
+            for i in 0..5 {
+                let dx = x0 + 2.0 + i as f32 * ((x1 - x0 - 4.0) / 4.0);
+                painter.circle_filled(pos2(dx, c.y + s * 0.6), 1.1, soft);
+            }
+        }
+        Tool::Bucket => {
+            // Upright paint bucket: tapered body and an arched handle.
+            let rim_y = c.y - s * 0.3;
+            let bottom_y = c.y + s * 0.85;
+            painter.add(Shape::closed_line(
+                vec![
+                    pos2(c.x - s * 0.72, rim_y),
+                    pos2(c.x + s * 0.72, rim_y),
+                    pos2(c.x + s * 0.5, bottom_y),
+                    pos2(c.x - s * 0.5, bottom_y),
+                ],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - s * 0.4, rim_y),
+                    pos2(c.x, rim_y - s * 0.62),
+                    pos2(c.x + s * 0.4, rim_y),
+                ],
+                stroke,
+            ));
         }
         Tool::Brush => {
-            // Diagonal nib with a chisel tip.
-            painter.line_segment(
-                [
-                    pos2(c.x - s * 0.9, c.y + s * 0.9),
-                    pos2(c.x + s * 0.25, c.y - s * 0.25),
-                ],
-                Stroke::new(3.0, color),
-            );
-            painter.add(Shape::convex_polygon(
-                vec![
-                    pos2(c.x + s * 0.2, c.y - s * 0.1),
-                    pos2(c.x + s * 0.95, c.y - s * 0.95),
-                    pos2(c.x + s * 0.6, c.y + s * 0.15),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            // Freehand squiggle — a pen stroke, not a diagonal slash (the old
+            // nib read as the same mark as the highlighter).
+            let pts: Vec<Pos2> = (0..=9)
+                .map(|i| {
+                    let t = i as f32 / 9.0;
+                    let x = c.x - s * 0.9 + t * s * 1.8;
+                    let y = c.y + (t * std::f32::consts::TAU * 1.6).sin() * s * 0.5;
+                    pos2(x, y)
+                })
+                .collect();
+            painter.add(Shape::line(pts, Stroke::new(2.0, color)));
         }
         Tool::Spotlight => {
-            // Beam from a source down to a lit pool.
-            let apex = pos2(c.x - s * 0.95, c.y - s * 0.95);
-            let pool = pos2(c.x + s * 0.3, c.y + s * 0.45);
-            let radius = vec2(s * 0.7, s * 0.42);
-            painter.line_segment([apex, pos2(pool.x - radius.x, pool.y)], stroke);
-            painter.line_segment([apex, pos2(pool.x + radius.x, pool.y)], stroke);
-            painter.add(Shape::ellipse_filled(
-                pool,
-                radius,
-                color.linear_multiply(0.22),
-            ));
-            painter.add(Shape::ellipse_stroke(pool, radius, stroke));
+            // A small lamp circle casting three diverging rays — a solid ink
+            // pool read as a dark shadow, not as light.
+            let lamp = pos2(c.x, c.y - s * 0.62);
+            painter.circle_filled(lamp, s * 0.34, color);
+            let ray = Stroke::new(1.7, color.linear_multiply(0.62));
+            for (dx, dy) in [(-0.85_f32, 0.95_f32), (0.0, 1.1), (0.85, 0.95)] {
+                painter.line_segment(
+                    [
+                        pos2(lamp.x + dx * s * 0.42, lamp.y + s * 0.58),
+                        pos2(lamp.x + dx * s, lamp.y + dy * s),
+                    ],
+                    ray,
+                );
+            }
         }
         Tool::Highlighter => {
-            // Horizontal marker band.
-            let band = Rect::from_center_size(pos2(c.x, c.y + s * 0.15), vec2(s * 1.9, s * 0.62));
-            painter.rect_filled(band, CornerRadius::same(2), color.linear_multiply(0.45));
-            painter.rect_stroke(
-                band,
-                CornerRadius::same(2),
-                Stroke::new(1.2, color),
-                StrokeKind::Middle,
+            // A WIDE chisel marker stroke with a soft band under it — the width
+            // is what separates it from the thin Brush squiggle.
+            let butt = pos2(c.x + s * 0.86, c.y - s * 0.92);
+            let tip = pos2(c.x - s * 0.3, c.y - s * 0.02);
+            painter.line_segment([butt, tip], Stroke::new(s * 0.62, color.linear_multiply(0.8)));
+            let band = Rect::from_center_size(
+                pos2(c.x, c.y + s * 0.68),
+                vec2(s * 1.8, s * 0.4),
             );
-            painter.add(Shape::convex_polygon(
-                vec![
-                    pos2(c.x - s * 0.95, c.y + s * 0.5),
-                    pos2(c.x - s * 0.35, c.y + s * 0.5),
-                    pos2(c.x - s * 0.6, c.y + s * 0.95),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+            painter.rect_filled(band, CornerRadius::same(2), soft);
         }
         Tool::Callout => {
             let body =
@@ -6178,22 +6810,22 @@ fn settings_button(ui: &mut egui::Ui) -> Response {
 }
 
 fn tool_button(ui: &mut egui::Ui, tool: Tool, active: bool) -> Response {
-    // W29: 28px (was 32) so all 13 tools fit the row at common desktop
-    // widths; icons are painted proportionally, so they scale with the box.
-    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    // W63: 32px (was 30) with rounder corners — bigger, friendlier targets;
+    // the icon grid scales with the box so all 13 still fit at common widths.
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
     let accent = pal_accent(ui);
     let fill = if active {
-        accent.linear_multiply(0.16)
+        accent.linear_multiply(0.20)
     } else if resp.hovered() {
         pal_hover(ui)
     } else {
         pal_surface(ui)
     };
     let border = if active { accent } else { pal_border(ui) };
-    ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(5),
+        CornerRadius::same(8),
         Stroke::new(if active { 1.5 } else { 1.0 }, border),
         StrokeKind::Outside,
     );
@@ -7078,7 +7710,7 @@ fn media_hud(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
 /// upload URL", which is more useful than a greyed-out item with no reason.
 #[cfg(feature = "native")]
 fn file_menu(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
-    ui.menu_button("File", |ui| {
+    ui.menu_button(egui::RichText::new("File").size(13.0), |ui| {
         ui.set_min_width(250.0);
         if ui
             .button("New…")
@@ -7182,7 +7814,7 @@ fn capture_menu(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
         widgets.inactive.fg_stroke.color = Color32::WHITE;
         widgets.hovered.fg_stroke.color = Color32::WHITE;
         widgets.active.fg_stroke.color = Color32::WHITE;
-        ui.menu_button(egui::RichText::new("Capture").strong(), |ui| {
+        ui.menu_button(egui::RichText::new("Capture").strong().size(13.0), |ui| {
             ui.set_min_width(250.0);
             if ui
                 .add_enabled(!capturing, egui::Button::new("Full screen"))
@@ -7303,14 +7935,15 @@ fn capture_menu(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
     });
 }
 
-/// The frozen-screen region picker (record/scroll): crop-frame idiom, but the
-/// pixels are screen pixels so the rect goes straight to the engine.
-/// Returns true when it handled the whole central panel.
-fn region_picker(ui: &mut egui::Ui, app: &mut SnagCraftApp) -> bool {
+/// The frozen-screen region picker (capture region / record / scroll): crop-frame
+/// idiom, but the pixels are screen pixels so the rect goes straight to the
+/// engine. Painted over `avail` — the whole monitor when the picker overlay
+/// owns the screen (W47), or the canvas area otherwise.
+/// Returns true when it handled the area.
+fn region_picker_in(ui: &mut egui::Ui, app: &mut SnagCraftApp, avail: Rect) -> bool {
     let Some(pick) = app.pick.as_mut() else {
         return false;
     };
-    let avail = ui.available_rect_before_wrap();
     if !avail.is_positive() {
         return true;
     }
@@ -7428,13 +8061,23 @@ fn region_picker(ui: &mut egui::Ui, app: &mut SnagCraftApp) -> bool {
                 .rect_filled(img_rect, CornerRadius::ZERO, Color32::from_black_alpha(60));
         }
     }
-    let hint = format!(
-        "{} — drag a rectangle, Enter to start, Esc to cancel",
-        match pick.purpose {
-            PickPurpose::Record => "Recording region",
-            PickPurpose::Scroll => "Scrolling capture region",
+    let hint = match pick.purpose {
+        PickPurpose::Record => {
+            "Recording region — drag a rectangle, Enter to start, Esc to cancel".to_string()
         }
-    );
+        PickPurpose::Scroll => {
+            "Scrolling capture region — drag a rectangle, Enter to start, Esc to cancel".to_string()
+        }
+        PickPurpose::Region => {
+            "Drag to select a region of the screen — Enter confirm · Esc cancel".to_string()
+        }
+    };
+    // Snagit parity: the region screenshot finishes on mouse release, like
+    // Snagit's selection; a too-small drag keeps the overlay up so the user can
+    // simply drag again. Record/scroll keep Enter (their takes start on Enter).
+    let release_confirm = pick.purpose == PickPurpose::Region
+        && resp.drag_stopped()
+        && pick.rect.is_some_and(|r| r.w >= 8.0 && r.h >= 8.0);
     let bar = Rect::from_min_size(
         pos2(avail.left() + 12.0, avail.top() + 10.0),
         vec2(avail.width() - 24.0, 26.0),
@@ -7444,17 +8087,237 @@ fn region_picker(ui: &mut egui::Ui, app: &mut SnagCraftApp) -> bool {
     ui.painter().text(
         bar.left_center() + vec2(10.0, 0.0),
         Align2::LEFT_CENTER,
-        hint,
+        &hint,
         FontId::proportional(12.5),
         Color32::WHITE,
     );
+    if release_confirm {
+        app.confirm_region_pick();
+    }
     true
+}
+
+/// W47: the region picker as a full-screen overlay — Snagit parity. The editor
+/// chrome is not drawn at all while the picker is up: the frozen screen fills
+/// the whole (fullscreen) window, the cursor is a crosshair, everything outside
+/// the dragged frame is dimmed and the size label sits on the frame. Enter
+/// confirms, Esc cancels (handled by `handle_keys`).
+fn pick_overlay(ctx: &egui::Context, app: &mut SnagCraftApp) {
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::new("snagcraft-pick-overlay"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            region_picker_in(ui, app, screen);
+        });
 }
 
 // ------------------------------------------------------------------- the shell
 
 /// W22: the live tile's format badge (`renderFilm`: the extension uppercased,
 /// a generic fallback when there is none).
+/// W51: a recording playing inside the app. ffmpeg streams frames
+/// (rawvideo → Surface → egui texture) at the file's pace; ffplay plays the
+/// audio track from the same offset. Pause/seek simply restart from the time.
+#[cfg(feature = "native")]
+pub struct VideoPlayer {
+    pub path: PathBuf,
+    pub name: String,
+    pub w: u32,
+    pub h: u32,
+    pub duration: f64,
+    pub base: f64,
+    pub started: Option<std::time::Instant>,
+    pub playing: bool,
+    pub tex: Option<egui::TextureHandle>,
+    pub error: Option<String>,
+    frames: Option<mpsc::Receiver<snagcraft_raster::Surface>>,
+    video: Option<std::process::Child>,
+    audio: Option<std::process::Child>,
+}
+
+#[cfg(feature = "native")]
+impl VideoPlayer {
+    pub fn new(path: PathBuf, name: String, w: u32, h: u32, duration: f64) -> Self {
+        Self {
+            path,
+            name,
+            w,
+            h,
+            duration,
+            base: 0.0,
+            started: None,
+            playing: false,
+            tex: None,
+            error: None,
+            frames: None,
+            video: None,
+            audio: None,
+        }
+    }
+
+    pub fn position(&self) -> f64 {
+        match self.started {
+            Some(t) => (self.base + t.elapsed().as_secs_f64()).min(self.duration),
+            None => self.base.min(self.duration),
+        }
+    }
+
+    /// Start (or restart) decoding at `at` seconds.
+    pub fn play_from(&mut self, _ctx: &egui::Context, at: f64) {
+        self.finish();
+        self.error = None;
+        self.base = at.clamp(0.0, self.duration);
+        // Cap the decode width and keep both dimensions even (rawvideo pipe).
+        let out_w = (self.w.min(960).max(2)) & !1;
+        let out_h = (((self.h as f64) * (out_w as f64) / (self.w.max(1) as f64)).round() as u32)
+            .max(2)
+            & !1;
+        let at_arg = format!("{:.3}", self.base);
+        let video = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-re",
+                "-ss",
+                &at_arg,
+                "-i",
+            ])
+            .arg(&self.path)
+            .args([
+                "-an",
+                "-vf",
+                &format!("scale={out_w}:{out_h}"),
+                "-r",
+                "30",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match video {
+            Ok(mut child) => {
+                let stdout = child.stdout.take();
+                let (tx, rx) = mpsc::sync_channel::<snagcraft_raster::Surface>(2);
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let Some(mut out) = stdout else { return };
+                    let len = (out_w * out_h * 4) as usize;
+                    let mut buf = vec![0u8; len];
+                    loop {
+                        if out.read_exact(&mut buf).is_err() {
+                            break;
+                        }
+                        let Some(frame) =
+                            image::RgbaImage::from_raw(out_w, out_h, buf.clone())
+                        else {
+                            break;
+                        };
+                        if tx.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                });
+                self.frames = Some(rx);
+                self.video = Some(child);
+                self.audio = std::process::Command::new("ffplay")
+                    .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", &at_arg])
+                    .arg(&self.path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok();
+                self.playing = true;
+                self.started = Some(std::time::Instant::now());
+            }
+            Err(err) => {
+                self.error = Some(format!("ffmpeg is not available: {err}"));
+                self.playing = false;
+                self.started = None;
+            }
+        }
+    }
+
+    /// Jump to `sec` and keep playing.
+    pub fn seek_to(&mut self, ctx: &egui::Context, sec: f64) {
+        self.play_from(ctx, sec);
+    }
+
+    pub fn pause(&mut self) {
+        if self.started.is_some() {
+            self.base = self.position();
+        }
+        self.stop_children();
+        self.playing = false;
+        self.started = None;
+    }
+
+    /// Stop children and rewind to 0 (the stream ended / the window closed).
+    pub fn finish(&mut self) {
+        self.stop_children();
+        self.playing = false;
+        self.started = None;
+        self.base = 0.0;
+    }
+
+    fn stop_children(&mut self) {
+        if let Some(mut c) = self.video.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(mut a) = self.audio.take() {
+            let _ = a.kill();
+            let _ = a.wait();
+        }
+        self.frames = None;
+    }
+}
+
+/// W51: width, height and duration of a video via ffprobe.
+#[cfg(feature = "native")]
+fn player_probe(path: &std::path::Path) -> Option<(u32, u32, f64)> {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height:format=duration",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (mut w, mut h, mut d) = (0u32, 0u32, 0.0f64);
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("width=") {
+            w = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("height=") {
+            h = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("duration=") {
+            d = v.trim().parse().unwrap_or(0.0);
+        }
+    }
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h, if d > 0.0 { d } else { 60.0 }))
+}
+
 fn recent_badge(path: &Path) -> String {
     let ext = path
         .extension()
@@ -7554,6 +8417,11 @@ fn filmstrip(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                         #[cfg(feature = "native")]
                         let mut video_seen = 0usize;
                         for index in 0..app.recent.len() {
+                            // W51: a recording tile must read as a recording at a
+                            // glance — play chip over the thumb and a red REC badge.
+                            let video_tile = snagcraft_io::recent::is_video_container(
+                                &app.recent[index].path,
+                            );
                             #[cfg(feature = "native")]
                             let is_video =
                                 snagcraft_io::recent::is_video_container(&app.recent[index].path);
@@ -7666,13 +8534,35 @@ fn filmstrip(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                                     ));
                                 }
                             }
-                            let badge = recent_badge(&path);
+                            // W51: a recording reads as a recording at a glance —
+                            // the placeholder already has a play triangle, and a
+                            // real thumbnail gets a play chip + the red REC badge.
+                            if video_tile {
+                                let c = thumb_rect.center();
+                                ui.painter()
+                                    .circle_filled(c, 12.0, Color32::from_black_alpha(150));
+                                ui.painter().add(egui::epaint::PathShape::convex_polygon(
+                                    vec![
+                                        pos2(c.x - 3.5, c.y - 6.0),
+                                        pos2(c.x - 3.5, c.y + 6.0),
+                                        pos2(c.x + 7.0, c.y),
+                                    ],
+                                    Color32::WHITE,
+                                    Stroke::NONE,
+                                ));
+                            }
+                            let badge = if video_tile {
+                                "REC".to_string()
+                            } else {
+                                recent_badge(&path)
+                            };
+                            let badge_color = if video_tile { WIDGET_RED } else { accent };
                             let time = recent_time(ts);
                             let cap_y = rect.top() + pad + 48.0 + 4.0;
                             let galley = ui.painter().layout_no_wrap(
                                 badge.clone(),
                                 egui::FontId::proportional(9.0),
-                                accent,
+                                badge_color,
                             );
                             let badge_rect = Rect::from_min_size(
                                 pos2(rect.left() + pad, cap_y),
@@ -7686,7 +8576,7 @@ fn filmstrip(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                             ui.painter().galley(
                                 pos2(badge_rect.left() + 4.0, badge_rect.top() + 1.0),
                                 galley,
-                                accent,
+                                badge_color,
                             );
                             ui.painter().text(
                                 pos2(rect.right() - pad, cap_y),
@@ -7707,7 +8597,18 @@ fn filmstrip(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                                 path.display()
                             ));
                             if resp.clicked() {
-                                to_open = Some(path);
+                                // W51: a recording opens in the built-in player.
+                                #[cfg(feature = "native")]
+                                if video_tile {
+                                    app.open_player(&ctx, path.clone());
+                                } else {
+                                    to_open = Some(path);
+                                }
+                                #[cfg(not(feature = "native"))]
+                                {
+                                    let _ = video_tile;
+                                    to_open = Some(path);
+                                }
                             }
                         }
                     });
@@ -7740,6 +8641,9 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
     app.poll_web_clipboard();
     app.poll_capture(&ctx);
     app.poll_media();
+    // W51: land decoded recording frames in the in-app player.
+    #[cfg(feature = "native")]
+    app.poll_player(&ctx);
     // W28: land finished off-thread video thumbnails onto the Recent tiles.
     #[cfg(feature = "native")]
     app.poll_video_thumbs(&ctx);
@@ -7756,6 +8660,45 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
     }
     app.handle_close_request(&ctx);
 
+    // W63: the startup blank canvas matches the user's screen resolution.
+    // Only while it is still the pristine 1000×640 blank (no capture / open /
+    // annotation has replaced it), and only once. The desktop shell opts in;
+    // headless tests keep `startup_screen_canvas` false.
+    if app.startup_screen_canvas {
+        if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+            let ppp = ctx.pixels_per_point();
+            let w = (monitor.x * ppp).round() as u32;
+            let h = (monitor.y * ppp).round() as u32;
+            let pristine = {
+                let sess = app.sess();
+                sess.doc()
+                    .map(|d| d.size.w == 1000 && d.size.h == 640 && d.objects.is_empty())
+                    .unwrap_or(false)
+            };
+            if pristine && w > 0 && h > 0 {
+                let _ = app.exec("doc.new", serde_json::json!({"w": w, "h": h, "bg": "white"}));
+                app.doc_dirty = false;
+                app.tex = None;
+            }
+            app.startup_screen_canvas = false;
+        }
+    }
+
+    // W47: the region picker owns the whole screen (Snagit-style fullscreen
+    // overlay): no toolbar, canvas, panels or status bar — checked before any
+    // panel is drawn so nothing else paints into this frame.
+    if app.pick.is_some() {
+        // Keep polling while the picker is up: the freeze worker cannot always
+        // hold an egui Context (a pick started from the launch args runs before
+        // the first frame), and the drag needs live frames.
+        ctx.request_repaint_after(Duration::from_millis(60));
+        handle_keys(&ctx, app);
+        if app.pick.is_some() {
+            pick_overlay(&ctx, app);
+            return;
+        }
+    }
+
     media_hud(ui, app);
     countdown_hud(&ctx, app);
 
@@ -7763,10 +8706,23 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
         .frame(
             egui::Frame::new()
                 .fill(pal_panel(ui))
-                .inner_margin(egui::Margin::symmetric(8, 6))
+                .inner_margin(egui::Margin::symmetric(10, 7))
                 .stroke(Stroke::new(1.0, pal_border(ui))),
         )
         .show(ui, |ui| {
+            // W63: bigger, friendlier controls — roomier padding, rounder
+            // corners and a slight hover grow give the bar a livelier feel.
+            // W63: bigger, friendlier controls — roomier padding, rounder
+            // corners and a slight hover grow give the bar a livelier feel.
+            ui.spacing_mut().button_padding = vec2(9.0, 5.0);
+            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+            {
+                let w = &mut ui.visuals_mut().widgets;
+                w.inactive.corner_radius = CornerRadius::same(8);
+                w.hovered.corner_radius = CornerRadius::same(8);
+                w.active.corner_radius = CornerRadius::same(8);
+                w.hovered.expansion = 1.0;
+            }
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     #[cfg(feature = "native")]
@@ -7779,43 +8735,27 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                         (sess.can_redo(), sess.can_undo())
                     };
                     ui.add_enabled_ui(can_redo, |ui| {
-                        if ui.button("Redo").on_hover_text("Ctrl+Shift+Z").clicked() {
+                        if ui.button(egui::RichText::new("Redo").size(13.0)).on_hover_text("Ctrl+Shift+Z").clicked() {
                             app.dispatch("edit.redo", serde_json::json!({}));
                         }
                     });
                     ui.add_enabled_ui(can_undo, |ui| {
-                        if ui.button("Undo").on_hover_text("Ctrl+Z").clicked() {
+                        if ui.button(egui::RichText::new("Undo").size(13.0)).on_hover_text("Ctrl+Z").clicked() {
                             app.dispatch("edit.undo", serde_json::json!({}));
                         }
                     });
-                    // W17: group the strip — edit ops | document ops | menus.
-                    // W29: Open/Export/Resize moved into the File menu so the
-                    // row leaves room for all 13 tools at common widths.
                     ui.separator();
-                    if ui
-                        .button("Copy")
-                        .on_hover_text("Copy image to clipboard (Ctrl+C)")
-                        .clicked()
-                    {
+                    if ui.button(egui::RichText::new("Copy").size(13.0)).on_hover_text("Copy image to clipboard (Ctrl+C)").clicked() {
                         app.copy_to_clipboard();
                     }
-                    if ui
-                        .button("Save")
-                        .on_hover_text("Save a flattened copy into your save folder (Ctrl+S)")
-                        .clicked()
-                    {
+                    if ui.button(egui::RichText::new("Save").size(13.0)).on_hover_text("Save a flattened copy into your save folder (Ctrl+S)").clicked() {
                         app.save_now();
                     }
                     ui.separator();
                     let recent_chip = egui::Button::new(
-                        egui::RichText::new(format!("Recent ({})", app.recent_count())).size(11.0),
-                    )
-                    .selected(app.film_open);
-                    if ui
-                        .add(recent_chip)
-                        .on_hover_text("Show or hide recent captures")
-                        .clicked()
-                    {
+                        egui::RichText::new(format!("Recent ({})", app.recent_count())).size(12.5),
+                    ).selected(app.film_open);
+                    if ui.add(recent_chip).on_hover_text("Show or hide recent captures").clicked() {
                         app.film_open = !app.film_open;
                     }
                     #[cfg(feature = "native")]
@@ -7824,37 +8764,28 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                     capture_menu(ui, app);
                     #[cfg(feature = "native")]
                     ui.add_enabled_ui(!capturing, |ui| {
-                        if ui
-                            .button("OCR")
-                            .on_hover_text("Grab text (OCR) from the current image")
-                            .clicked()
-                        {
+                        if ui.button(egui::RichText::new("OCR").size(13.0)).on_hover_text("Grab text (OCR) from the current image").clicked() {
                             app.run_ocr();
                         }
                     });
                     ui.separator();
-
-                    // Tools fill the rest of the row, left to right, one row only:
-                    // overflow scrolls horizontally instead of wrapping.
+                    // Tools fill the rest of the row, left to right, one row only.
                     let width = ui.available_width();
-                    ui.allocate_ui_with_layout(
-                        vec2(width, 32.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            egui::ScrollArea::horizontal()
-                                .id_salt("toolbar-tools")
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
-                                        for tool in Tool::ALL {
-                                            if tool_button(ui, tool, app.tool == tool).clicked() {
-                                                app.select_tool(tool);
-                                            }
-                                        }
-                                    });
-                                });
-                        },
-                    );
+                    ui.allocate_ui_with_layout(vec2(width, 36.0), Layout::left_to_right(Align::Center), |ui| {
+                        egui::ScrollArea::horizontal().id_salt("toolbar-tools").show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
+                                for tool in Tool::ALL {
+                                    if matches!(tool, Tool::Arrow | Tool::Callout) {
+                                        ui.add_space(2.0); ui.separator(); ui.add_space(2.0);
+                                    }
+                                    if tool_button(ui, tool, app.tool == tool).clicked() {
+                                        app.select_tool(tool);
+                                    }
+                                }
+                            });
+                        });
+                    });
                 });
             });
         });
@@ -7935,7 +8866,7 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
         )
         .show(ui, |ui| {
             // Recording / scrolling-capture region picker owns the canvas.
-            if region_picker(ui, app) {
+            if region_picker_in(ui, app, ui.available_rect_before_wrap()) {
                 return;
             }
             let avail = ui.available_rect_before_wrap();
@@ -8785,6 +9716,9 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
     app.ocr_window(&ctx);
     app.timelapse_dialog(&ctx);
     app.new_canvas_dialog(&ctx);
+    // W51: the in-app recording player.
+    #[cfg(feature = "native")]
+    app.player_window(&ctx);
     app.resize_dialog(&ctx);
     #[cfg(feature = "native")]
     app.monitor_picker_dialog(&ctx);

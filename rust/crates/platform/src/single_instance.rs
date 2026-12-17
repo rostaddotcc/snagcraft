@@ -83,9 +83,71 @@ pub fn acquire_or_forward(args: &[String]) -> Result<Instance, PlatformError> {
     forward_or_listen(&path, args)
 }
 
+/// W55: is a SnagCraft session listening on the instance socket? The widget
+/// helper polls this so it never outlives the main app.
+#[cfg(unix)]
+pub fn instance_alive() -> bool {
+    someone_listening(&socket_path()).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+pub fn instance_alive() -> bool {
+    true
+}
+
+/// W49: take the instance lock WITHOUT forwarding, retrying while the previous
+/// instance is still shutting down. The region-picker process is spawned by the
+/// editor just before the editor closes itself, so its socket still answers for
+/// a moment; forwarding the picker's argv back into that dying editor would
+/// start a second picker and loop.
+pub fn acquire_waited(wait: std::time::Duration) -> Result<Instance, PlatformError> {
+    let path = socket_path();
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if someone_listening(&path)? {
+            if std::time::Instant::now() >= deadline {
+                return Err(PlatformError::Io(format!(
+                    "the previous instance never released {}",
+                    path.display()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            continue;
+        }
+        return listen(&path);
+    }
+}
+
+#[cfg(unix)]
+fn someone_listening(path: &Path) -> Result<bool, PlatformError> {
+    use std::os::unix::net::UnixStream;
+    match UnixStream::connect(path) {
+        Ok(_) => Ok(true),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(PlatformError::Io(format!(
+            "cannot connect to {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn acquire_waited(_wait: std::time::Duration) -> Result<Instance, PlatformError> {
+    Err(PlatformError::Io("single-instance waiting is unix-only".into()))
+}
+
 #[cfg(unix)]
 fn forward_or_listen(path: &Path, args: &[String]) -> Result<Instance, PlatformError> {
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
 
     let mut stream = match UnixStream::connect(path) {
         Ok(stream) => Some(stream),
@@ -120,6 +182,12 @@ fn forward_or_listen(path: &Path, args: &[String]) -> Result<Instance, PlatformE
     }
 
     // No live owner: drop whatever stale socket file is left behind.
+    listen(path)
+}
+
+#[cfg(unix)]
+fn listen(path: &Path) -> Result<Instance, PlatformError> {
+    use std::os::unix::net::UnixListener;
     match std::fs::remove_file(path) {
         Ok(()) => tracing::debug!(path = %path.display(), "removed stale instance socket"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -149,6 +217,13 @@ fn forward_or_listen(path: &Path, args: &[String]) -> Result<Instance, PlatformE
 
     tracing::info!(path = %path.display(), "listening for later launches");
     Ok(Instance::Primary { rx })
+}
+
+#[cfg(not(unix))]
+fn listen(_path: &Path) -> Result<Instance, PlatformError> {
+    Ok(Instance::Primary {
+        rx: channel::<Vec<String>>().1,
+    })
 }
 
 #[cfg(unix)]

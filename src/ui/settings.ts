@@ -130,6 +130,24 @@ export interface DefaultToolStatus {
   detail: string;
 }
 
+/**
+ * State of the widget-placement rule (KDE Plasma on Wayland): one KWin
+ * window rule that keeps the floating widget above other windows and lets
+ * KWin remember its position across restarts. See src-tauri/src/widget_rules.rs.
+ */
+export interface WidgetRulesStatus {
+  /** False outside KDE Wayland / without the KDE tools — card stays hidden. */
+  supported: boolean;
+  /** "KDE Plasma (Wayland)" when supported. */
+  desktop: string;
+  /** The rule is present and forces keep-above + remember-position. */
+  installed: boolean;
+  /** A backup of the previous kwinrulesrc state exists. */
+  canRestore: boolean;
+  /** Honest reason when unsupported; empty otherwise. */
+  detail: string;
+}
+
 export interface ExportSettings {
   format: ExportFormat;
   quality: number;
@@ -397,6 +415,12 @@ export interface SettingsOptions {
   setDefaultTool?(): Promise<DefaultToolStatus>;
   /** Put the desktop's previous screenshot bindings back; returns state. */
   restoreDefaultTool?(): Promise<DefaultToolStatus>;
+  /** Widget-placement rule state (KDE Wayland; Tauri stays in the shell). */
+  getWidgetRulesStatus?(): Promise<WidgetRulesStatus>;
+  /** Install the keep-above + remember-position KWin rule after confirmation. */
+  setWidgetRules?(): Promise<WidgetRulesStatus>;
+  /** Remove the rule and restore kwinrulesrc; returns state. */
+  restoreWidgetRules?(): Promise<WidgetRulesStatus>;
   /** Ask GitHub for the newest release; resolves to a one-line summary. */
   checkForUpdates?(): Promise<string>;
 }
@@ -500,6 +524,16 @@ export class SettingsPanel {
   private defaultToolStatus: DefaultToolStatus | null = null;
   private defaultToolMode: "idle" | "confirm" | "busy-apply" | "busy-restore" | "error" = "idle";
   private defaultToolError = "";
+  private widgetRulesEl!: HTMLElement;
+  private widgetRulesDesktopEl!: HTMLElement;
+  private widgetRulesNoteEl!: HTMLElement;
+  private widgetRulesApplyBtn!: HTMLButtonElement;
+  private widgetRulesConfirmBtn!: HTMLButtonElement;
+  private widgetRulesCancelBtn!: HTMLButtonElement;
+  private widgetRulesRestoreBtn!: HTMLButtonElement;
+  private widgetRulesStatus: WidgetRulesStatus | null = null;
+  private widgetRulesMode: "idle" | "confirm" | "busy-apply" | "busy-restore" | "error" = "idle";
+  private widgetRulesError = "";
   private diagBtn!: HTMLButtonElement;
   private diagFeedback!: HTMLElement;
   private lastFocus: HTMLElement | null = null;
@@ -692,6 +726,9 @@ export class SettingsPanel {
     // The default-tool card reads the OS each time the panel refreshes —
     // bindings can change outside the app (system settings, another tool).
     void this.refreshDefaultTool();
+    // Same for the widget-placement rule: the user may have edited or removed
+    // it in System Settings → Window Rules while SnagCraft was running.
+    void this.refreshWidgetRules();
   }
 
   /* ------------------------------------------------------------- internals */
@@ -897,6 +934,19 @@ export class SettingsPanel {
                 <span class="setting-sub">A small always-ready strip for one-click full or region captures.</span>
               </div>
               <button type="button" class="switch" id="settings-widget" role="switch" aria-checked="false" aria-labelledby="widget-label"><span class="switch-knob" aria-hidden="true"></span></button>
+            </div>
+            <div class="default-tool widget-rules" id="settings-widget-rules" data-state="idle" hidden>
+              <div class="default-tool-head">
+                <span class="setting-label">Widget placement</span>
+                <span class="default-tool-desktop" id="settings-widget-rules-desktop"></span>
+              </div>
+              <p class="default-tool-note" id="settings-widget-rules-note" role="status" aria-live="polite"></p>
+              <div class="default-tool-actions">
+                <button type="button" class="btn-secondary" id="settings-widget-rules-apply">Keep the widget on top…</button>
+                <button type="button" class="btn-primary" id="settings-widget-rules-confirm" hidden>Add the window rule</button>
+                <button type="button" class="btn-secondary" id="settings-widget-rules-cancel" hidden>Cancel</button>
+                <button type="button" class="btn-secondary" id="settings-widget-rules-restore" hidden>Remove the window rule</button>
+              </div>
             </div>
             <div class="setting-row">
               <div class="setting-row-text">
@@ -1185,6 +1235,13 @@ export class SettingsPanel {
     this.defaultToolConfirmBtn = root.querySelector<HTMLButtonElement>("#settings-default-tool-confirm")!;
     this.defaultToolCancelBtn = root.querySelector<HTMLButtonElement>("#settings-default-tool-cancel")!;
     this.defaultToolRestoreBtn = root.querySelector<HTMLButtonElement>("#settings-default-tool-restore")!;
+    this.widgetRulesEl = root.querySelector<HTMLElement>("#settings-widget-rules")!;
+    this.widgetRulesDesktopEl = root.querySelector<HTMLElement>("#settings-widget-rules-desktop")!;
+    this.widgetRulesNoteEl = root.querySelector<HTMLElement>("#settings-widget-rules-note")!;
+    this.widgetRulesApplyBtn = root.querySelector<HTMLButtonElement>("#settings-widget-rules-apply")!;
+    this.widgetRulesConfirmBtn = root.querySelector<HTMLButtonElement>("#settings-widget-rules-confirm")!;
+    this.widgetRulesCancelBtn = root.querySelector<HTMLButtonElement>("#settings-widget-rules-cancel")!;
+    this.widgetRulesRestoreBtn = root.querySelector<HTMLButtonElement>("#settings-widget-rules-restore")!;
 
     for (const closer of Array.from(root.querySelectorAll<HTMLElement>("[data-close]"))) {
       closer.addEventListener("click", () => this.close());
@@ -1247,6 +1304,16 @@ export class SettingsPanel {
     });
     this.defaultToolConfirmBtn.addEventListener("click", () => void this.applyDefaultTool());
     this.defaultToolRestoreBtn.addEventListener("click", () => void this.restoreDefaultTool());
+    this.widgetRulesApplyBtn.addEventListener("click", () => {
+      this.widgetRulesMode = "confirm";
+      this.paintWidgetRules();
+    });
+    this.widgetRulesCancelBtn.addEventListener("click", () => {
+      this.widgetRulesMode = "idle";
+      this.paintWidgetRules();
+    });
+    this.widgetRulesConfirmBtn.addEventListener("click", () => void this.applyWidgetRules());
+    this.widgetRulesRestoreBtn.addEventListener("click", () => void this.restoreWidgetRules());
 
     this.intervalSelect.addEventListener("change", () => {
       const parsed = Number(this.intervalSelect.value);
@@ -1544,6 +1611,121 @@ export class SettingsPanel {
     }
     this.paintDefaultTool();
     this.paintHotkeyStatus(this.opts.getHotkeyStatus());
+  }
+
+  /* ----------------------------------------------- widget placement (KDE) */
+
+  /** Re-read kwinrulesrc; the card hides itself outside KDE Wayland. */
+  private async refreshWidgetRules(): Promise<void> {
+    const get = this.opts.getWidgetRulesStatus;
+    if (!get) {
+      this.widgetRulesStatus = null;
+      this.paintWidgetRules();
+      return;
+    }
+    try {
+      this.widgetRulesStatus = await get();
+    } catch {
+      this.widgetRulesStatus = null;
+    }
+    this.paintWidgetRules();
+  }
+
+  /**
+   * Render the widget-placement card. Unlike the default-tool card this one
+   * is useful whenever it is supported: Wayland clients cannot keep
+   * themselves above other windows or position themselves, so the KWin rule
+   * is the only path to both behaviours on KDE.
+   */
+  private paintWidgetRules(): void {
+    const status = this.widgetRulesStatus;
+    const visible = !!status?.supported;
+    this.widgetRulesEl.hidden = !visible;
+    if (!visible || !status) return;
+
+    this.widgetRulesDesktopEl.textContent = status.desktop;
+    const mode = this.widgetRulesMode;
+    const busy = mode === "busy-apply" || mode === "busy-restore";
+    const confirm = mode === "confirm";
+    const active = status.installed && !busy && mode !== "error" && !confirm;
+
+    this.widgetRulesEl.dataset.state = active
+      ? "ok"
+      : mode === "error"
+        ? "warn"
+        : confirm
+          ? "confirm"
+          : "idle";
+
+    let note: string;
+    if (mode === "busy-apply") {
+      note = "Adding the window rule to KWin…";
+    } else if (mode === "busy-restore") {
+      note = "Removing the window rule…";
+    } else if (mode === "error") {
+      note = `Could not change the window rule: ${esc(this.widgetRulesError)}`;
+    } else if (confirm) {
+      note =
+        "This adds one rule to KDE's own window rules (System Settings → Window Management → " +
+        "Window Rules), matching only the SnagCraft widget: <strong>keep above other windows</strong> " +
+        "(forced), <strong>position remembered</strong> — KWin stores where you drag the widget and " +
+        "puts it back there on every launch — and no taskbar/Alt+Tab entry. Nothing else in your " +
+        "window rules is touched, and you can remove the rule here at any time.";
+    } else if (active) {
+      note =
+        "The widget stays above other windows, and KWin remembers where you put it — drag it " +
+        "anywhere and it comes back to that spot on the next launch. Manage or remove the rule " +
+        "here, or in System Settings → Window Rules.";
+    } else {
+      note =
+        "On Wayland, apps cannot keep themselves above other windows or choose their own " +
+        "position — the compositor decides. SnagCraft can ask KWin for both through one window " +
+        "rule: the widget stays on top and comes back where you left it.";
+    }
+    this.widgetRulesNoteEl.innerHTML = note;
+
+    this.widgetRulesApplyBtn.hidden = busy || confirm || active;
+    this.widgetRulesConfirmBtn.hidden = !confirm;
+    this.widgetRulesCancelBtn.hidden = !confirm;
+    this.widgetRulesRestoreBtn.hidden = busy || confirm || !status.canRestore;
+    this.widgetRulesApplyBtn.disabled = busy;
+    this.widgetRulesConfirmBtn.disabled = busy;
+    this.widgetRulesCancelBtn.disabled = busy;
+    this.widgetRulesRestoreBtn.disabled = busy;
+  }
+
+  /** Confirmed install: force keep-above + remember position, backup first. */
+  private async applyWidgetRules(): Promise<void> {
+    const set = this.opts.setWidgetRules;
+    if (!set || this.widgetRulesMode === "busy-apply") return;
+    this.widgetRulesMode = "busy-apply";
+    this.paintWidgetRules();
+    try {
+      this.widgetRulesStatus = await set();
+      this.widgetRulesMode = "idle";
+      this.widgetRulesError = "";
+    } catch (e) {
+      this.widgetRulesMode = "error";
+      this.widgetRulesError = e instanceof Error ? e.message : String(e);
+    }
+    this.paintWidgetRules();
+  }
+
+  /** One-click undo: remove the rule, put kwinrulesrc back as it was. */
+  private async restoreWidgetRules(): Promise<void> {
+    const restore = this.opts.restoreWidgetRules;
+    if (!restore || this.widgetRulesMode === "busy-restore") return;
+    this.widgetRulesMode = "busy-restore";
+    this.paintWidgetRules();
+    try {
+      this.widgetRulesStatus = await restore();
+      this.widgetRulesMode = "idle";
+      this.widgetRulesError = "";
+    } catch (e) {
+      this.widgetRulesMode = "error";
+      this.widgetRulesError = e instanceof Error ? e.message : String(e);
+    }
+    this.paintWidgetRules();
   }
 
   private async resetFolder(): Promise<void> {

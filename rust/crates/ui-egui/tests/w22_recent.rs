@@ -139,12 +139,34 @@ fn video_tiles_keep_the_film_placeholder() {
     let mut h = harness(&dir);
     {
         let app = h.state_mut();
-        // No decodable thumb: the tile must fall back to the ▶ placeholder,
-        // with the video's extension as the badge.
+        // No decodable thumb: the tile must fall back to the film placeholder,
+        // with the red REC badge (W51: recordings are labelled REC, not "MP4").
         app.push_recent(dir.join("take.mp4"));
         app.film_open = true;
     }
     h.run_steps(2);
-    let _ = h.get_by_label_contains("take.mp4 · MP4 ·");
+    let _ = h.get_by_label_contains("take.mp4 · REC ·");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_recording_tile_wears_a_play_chip_and_a_red_rec_badge() {
+    let dir = scratch("rec");
+    let shot = write_png(&dir, "rec-shot.png", 40, 30);
+    let clip = dir.join("rec-take.mp4");
+    std::fs::write(&clip, b"not a real mp4").unwrap();
+    let mut h = harness(&dir);
+    {
+        let app = h.state_mut();
+        app.recent.clear();
+        app.push_recent(shot);
+        app.push_recent(clip);
+        app.film_open = true;
+    }
+    h.run_steps(3);
+    // The recording tile's accessible name carries the REC badge (the image
+    // tile carries its extension): "<name> · REC · <time>". (No PNG snapshot:
+    // the tile's time caption is the wall clock and would change every run.)
+    let _ = h.get_by_label_contains("rec-take.mp4 · REC ·");
+    let _ = h.get_by_label_contains("rec-shot.png · PNG ·");
 }

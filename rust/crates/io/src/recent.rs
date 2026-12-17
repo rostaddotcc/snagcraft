@@ -39,7 +39,7 @@ pub struct RecentEntry {
     pub mtime: SystemTime,
 }
 
-/// Newest-first image files in `dir`, at most `limit` (clamped to
+/// Newest-first captures in `dir`, at most `limit` (clamped to
 /// [`RECENT_SCAN_MAX`]). `limit == 0` returns nothing. Unreadable entries are
 /// skipped, never reported as errors.
 pub fn scan_recent(dir: &Path, limit: usize) -> Vec<RecentEntry> {
@@ -53,7 +53,7 @@ pub fn scan_recent(dir: &Path, limit: usize) -> Vec<RecentEntry> {
     let mut entries = Vec::new();
     for entry in read.flatten().take(RECENT_SCAN_MAX * 8) {
         let path = entry.path();
-        if !is_recent_image(&path) {
+        if !is_recent_item(&path) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -83,6 +83,14 @@ pub fn is_recent_image(path: &Path) -> bool {
         return false;
     };
     path.is_file() && RECENT_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+/// W61: every regular file the strip lists — an image or a video recording.
+/// Recordings were filtered out by `is_recent_image` alone, so a recording
+/// never showed up in Recents (and its REC tile + player were unreachable
+/// from the strip).
+pub fn is_recent_item(path: &Path) -> bool {
+    is_recent_image(path) || (is_video_container(path) && path.is_file())
 }
 
 /// Decode `path` and downscale it to fit `max_edge`, preserving aspect ratio.
@@ -290,10 +298,13 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), b"hi").expect("write txt");
         std::fs::write(dir.join("movie.mp4"), b"not really").expect("write mp4");
         std::fs::create_dir_all(dir.join("photo.jpg")).expect("dir named like an image");
+        age(&dir.join("movie.mp4"), 5);
 
+        // W61: recordings are recent items too (REC tiles + in-app player).
         let got = scan_recent(&dir, 12);
-        assert_eq!(got.len(), 1, "only the png is a recent image");
+        assert_eq!(got.len(), 2, "the png and the mp4 are recent items");
         assert_eq!(got[0].name, "shot.png");
+        assert_eq!(got[1].name, "movie.mp4");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

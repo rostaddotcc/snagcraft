@@ -16,6 +16,7 @@ mod timelapse;
 mod tray;
 mod update;
 mod upload;
+mod widget_rules;
 mod windows;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -108,6 +109,11 @@ pub fn run() {
             windows::close_widget,
             windows::toggle_widget,
             windows::widget_capture,
+            // Widget placement on KDE Wayland (KWin window rule: keep above
+            // + remember position). See widget_rules.rs.
+            widget_rules::widget_rules_status,
+            widget_rules::set_widget_rules,
+            widget_rules::restore_widget_rules,
             // Wayland GlobalShortcuts portal (degrades to backend="none")
             hotkeys::register_hotkeys,
             hotkeys::get_hotkey_status,

@@ -102,7 +102,7 @@ fn logic_lands_the_freeze_and_restores_the_windows() {
     assert!(!app.hidden && !app.pick_hidden, "windows back for the drag");
     assert!(app.pick_has_surface(), "the freeze landed on the picker");
     assert!(
-        app.status.contains("Drag a rectangle"),
+        app.status.contains("Drag to select a region"),
         "the picker prompts for the drag: {}",
         app.status
     );

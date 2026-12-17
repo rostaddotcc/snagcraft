@@ -39,6 +39,11 @@ tauri-plugin-updater = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["screenshot", "global_shortcuts", "screencast", "tokio"] }
 pipewire = { version = "0.10", features = ["v0_3_34"] }
+# GTK access for the widget's size-request fix (see windows.rs): GTK raises
+# every min-size hint to at least the content's requisition, and the WebKit
+# view reports 200x200 — the vbox size request overrides that. Same gtk crate
+# version tao/tauri already link (0.18), so no second GTK in the tree.
+gtk = "0.18"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 xcap = "0.9"

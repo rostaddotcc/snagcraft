@@ -241,10 +241,11 @@ fn close_request_hides_to_the_tray_when_configured() {
     h.run_steps(1);
     let commands = root_commands(&h);
     assert!(
-        commands
-            .iter()
-            .any(|c| matches!(c, egui::ViewportCommand::Visible(false))),
-        "a tray-ready shell hides instead of quitting"
+        commands.iter().any(|c| matches!(
+            c,
+            egui::ViewportCommand::Visible(false) | egui::ViewportCommand::Minimized(true)
+        )),
+        "a tray-ready shell hides instead of quitting (Visible(false) on X11, Minimized on Wayland)"
     );
     assert!(
         commands

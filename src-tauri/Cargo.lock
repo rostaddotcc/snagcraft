@@ -4374,6 +4374,7 @@ dependencies = [
  "arboard",
  "ashpd",
  "base64 0.22.1",
+ "gtk",
  "image",
  "pipewire",
  "serde",

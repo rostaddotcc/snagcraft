@@ -2004,3 +2004,550 @@ live pass + gates (trim/relicense/cutover/external post). NO releases published.
 | `EFRAME_SCREENSHOT_TO` usable for headless shots | Asserts "not yet implemented for wgpu backend" (wgpu_integration.rs:143) | Use `ctx.request_screenshot(cb)` (wgpu-supported) or egui_kittest offscreen |
 | `--selftest` screenshots on pn53 | Locked GNOME session delivers no frame callbacks → frame counter never advances → no shot, no auto-exit (timeout 124) | kittest headless snapshot is the pn53 visual gate; selftest expected to work on unlocked KDE |
 | kittest `Harness::new_egui` | Does not exist in 0.37; use `Harness::builder().with_size(…).build_ui_state(\|ui,state\|…, state)` | Test written against the real API |
+
+
+### 2026-12-16 — W45: live wake on rostad's KDE box — CLI capture WORKS; the running app's portal calls time out
+
+Host: rostad's KDE Plasma 6.x / Wayland session, unlocked (the A1 gate host). `rust/` had
+no `target/` here (built on pn53 before); cold `cargo build -p snagcraft-cli` 1m55s,
+`cargo build -p snagcraft` (debug, 782 MB) built too.
+
+- **Gate 0a PASS — full-screen capture in pure Rust works live here.** `snagcraft-cli capture
+  <out.png>` → exit 0, 1920x1200 PNG, a real desktop screenshot, no dialog
+  (non-interactive `Screenshot` portal answers in ~100 ms on this Plasma).
+  CLI arg is positional: `capture <OUT>`, not `--out`.
+- **Gate 0b — the egui app starts and renders.** `snagcraft` (wgpu/Vulkan RADV) opens a
+  window: tool row, colour swatches, Width/Shadow, OCR, Capture, File, Recent (2), Save,
+  Copy, Undo, Redo, gear. Canvas is the blank 1000x640 new doc.
+- **BUG (reproducible, the "screenshots don't work" symptom): inside the running app every
+  capture fails.** `--control <port>` → `command.run {id: capture.full}` answers
+  `capture failed: portal timed out` after exactly 15 s (`PORTAL_TIMEOUT`). Portal log
+  (`$XDG_CACHE_HOME/snagcraft-portal.log`) shows `request sent (interactive=false)` then
+  `timed out after 15s` for every request from the app process — while a CLI-process
+  request in the same session, seconds later, logs `response ok` in 105 ms.
+  Evidence it is not the capture code: the app's own `diagnose_portal_at_startup()` probe
+  (detached thread, before the winit loop) SUCCEEDS in the same process
+  (`STARTUP PROBE Screenshot(no hide): OK file:///…png`), and the startup
+  `GlobalShortcuts CreateSession` ALSO fails with "Portal request didn't receive a
+  response". So portal method calls from the process stop being answered once the GUI loop
+  runs — not specific to Screenshot. Timed out in the `send()` future, i.e. the portal
+  method call itself never returned.
+  Next probe: launch with `RUST_LOG=snagcraft_capture=trace,ashpd=debug,zbus=debug`, call
+  `capture.full` via control, and compare with the probe's own connection/order (probe does
+  raw `Peer.Ping` + `Properties.Get` + `Screencast::new()` on one `Connection::session()`
+  before `Screenshot`). Suspect zbus connection/executor context in the app process.
+- **Control channel works** (`snagcraft --control <port>`; frames `{"id":0,"method":"auth",
+  "params":{"token":…}}` then `{"id":1,"method":…}`; token file is
+  `$XDG_CONFIG_HOME/snagcraft/control.token` — in this shell XDG_CONFIG_HOME points under
+  `~/.hermes/bot-desktop/xdg`). Methods: `auth`, `commands.list`, `command.run`,
+  `session.info`, `doc.inspect`, `ui.screenshot`. `snagcraft-cli control` has a read timeout
+  shorter than the 15 s portal budget — use a raw socket with a 60–90 s timeout for slow
+  commands.
+- Also: the app seems to start a capture of its own at launch (a `request sent` 5 s after
+  startup that times out) — status line showed "Capturing…" on the first run.
+
+
+### 2026-12-16 — W46: the portal hang ROOT CAUSE, Region picker, hide-before-grab
+
+All three "the Rust build can't capture" symptoms (Screenshot 15 s timeout, ScreenCast
+window picker 15 s timeout, GlobalShortcuts "Portal request didn't receive a response")
+had ONE cause, and it was ours: `ashpd` caches its session connection in a
+**process-global `static SESSION: OnceLock<zbus::Connection>`** (`ashpd-0.14.0/src/proxy.rs`).
+`diagnose_portal_at_startup()` (W43) spawned a throwaway tokio runtime, built ashpd
+proxies (`Screencast::new()`, then a real `Screenshot::request().send()`) inside it and
+dropped the runtime — the cached connection's socket task died with the runtime, so every
+later portal call on the cached connection hung until its timeout. The probe also wrote a
+`~/Pictures/Screenshot_*.png` on every launch. CLI was unaffected (no probe → first use
+inside a live runtime); the probe itself succeeded (it ran before the runtime died).
+
+- **Fix 1** — `crates/capture/src/lib.rs::diagnose_portal_at_startup`: raw zbus calls only
+  (`Peer.Ping`, `Properties.Get`), no ashpd proxy, no Screenshot request. Verified: the
+  app no longer warns about GlobalShortcuts at startup, and `capture.full` through the
+  control channel answers in 0.13 s (portal 112–114 ms) instead of timing out.
+- **Fix 2** — `portal_screenshot` opens and times its OWN `Connection::session()`
+  (`CONNECT_TIMEOUT` 5 s) and passes it via `Screenshot::request().connection(Some(conn))`;
+  logs "session connection ok (name)" / "portal answered in N ms" / "timed out (waited N ms)".
+- **Fix 3** — Region is a real picker again: `PickPurpose::Region`, `capture_region()` →
+  `start_region_pick(Region)`; Enter crops the frozen screen via `Document::crop` and loads
+  ONLY that region (auto-save + Recent + "Captured region W×H"), matching Tauri
+  `runRegionCapture`. Kittest `crates/ui-egui/tests/w46_region_shot.rs` (drag → Enter →
+  document is the region). Live: rostad's own test shows
+  "Captured region 162 x 347 — auto-saved to …/.snagcraft/captures/…png".
+- **Fix 4** — capture worker threads wake the egui loop (`ctx.request_repaint()` right
+  after `HideForGrab` and after `Done`, in start_capture_delayed / capture_monitor /
+  start_picked_capture). Without it the app stayed in its own grab (screen-of-a-screen
+  mirror seen in rostad's screenshot); the settle stays 220 ms like Tauri.
+- Tests: snagcraft-capture 59/59, w30_pick_hide 3/3, w46_region_shot 1/1.
+- Still open: ScreenCast window picker live pass (timeout message was the same poison),
+  recording live, video thumbnails in Recent, hotkeys bind flow, tool parity + UI/UX.
+
+
+### 2026-12-16 — W47: Region capture is a full-screen Snagit-style overlay
+
+rostad: "region capture är inte bra. Man tar en full screenshot som man sen måste klippa ut
+en bit ur. Vi ska kopiera snagit appen". W46 cropped correctly but painted the frozen
+screen inside the editor window (toolbar around it). Now:
+
+- `start_region_pick` sends `ViewportCommand::Fullscreen(true)` before hiding for the grab;
+  `end_pick_overlay()` (called on confirm, cancel and every failure path in `poll_pick`)
+  sends `Fullscreen(false)`. The window comes back as the overlay itself.
+- `app_ui` returns early with `pick_overlay()` while `app.pick` is up: an `Area` over
+  `ctx.content_rect()` paints ONLY the frozen grab — no toolbar, canvas, panels or status.
+  `region_picker_in(ui, app, avail)` now takes the rect to paint into.
+- Region purpose behaves like Snagit: drag on the frozen screen (crosshair, outside dimmed,
+  white frame + corner handles, live "W × H" label, top hint
+  "Drag to select a region of the screen — Enter confirm · Esc cancel"); **mouse release
+  finishes the capture** when the rect is ≥ 8 px (a tiny drag keeps the overlay up); Enter
+  also confirms, Esc cancels. Record/scroll pickers keep Enter-to-start.
+- After the crop: editor returns windowed with ONLY the region (auto-save + Recent +
+  "Captured region W×H").
+- Tests: w46_region_shot 1/1, w30_pick_hide 3/3, w4_live region_pick 1/1 (snapshot
+  `w4_region_pick` re-blessed — it now shows the full-window overlay).
+
+
+### 2026-12-16 — W47b: the overlay works (black screen fixed)
+
+First W47 pass showed a black fullscreen window saying "Capturing the screen…":
+1. `Fullscreen(true)` was sent BEFORE the hide/grab — the grab captured our own empty
+   fullscreen window (portal answered 38 ms, saved a 9 KB black PNG). Now fullscreen is
+   sent in `poll_pick` only when the freeze has landed (together with the restore), so the
+   grab happens with the window hidden.
+2. The picker overlay early-return sat AFTER the panels (next to `handle_keys` at the end of
+   `app_ui`), so the toolbar still painted. Moved to the top of `app_ui` (right after the
+   polls, before `media_hud`/`Panel::top`), calling `handle_keys` itself.
+3. The freeze worker only posted to its mpsc channel: an idle egui loop waits for OS events,
+   so the surface never landed until the pointer moved. The worker now calls
+   `ctx.request_repaint()` after sending, and the picker branch asks for a 60 ms repaint
+   while it is up (also covers a pick started from the launch args before the first frame).
+4. Region finishes on mouse release (≥ 8 px) like Snagit; Enter also confirms, Esc cancels.
+   Hint: "Drag to select a region of the screen — Enter confirm · Esc cancel".
+
+Verified live (KDE Wayland, `snagcraft --region`): screenshot of the screen shows the
+borderless fullscreen overlay with the frozen desktop, crosshair and the hint bar — no
+editor chrome. Tests: w46 1/1, w30_pick_hide 3/3, w4_live region_pick 1/1.
+Known nit: a pick started from `--region` at launch runs before the first frame, so
+`hide_for_pick` has no ctx yet and the app window can appear in that freeze; the toolbar
+Region button (the normal path) hides properly.
+
+
+### 2026-12-16 — W48/W49: region capture that is actually clean on Wayland
+
+**Why the app window was always in the shot (W47b -> W48 diagnosis)**
+winit 0.30 on Wayland: `Window::set_visible` is a no-op (`window/mod.rs:253` — "Not
+possible on Wayland") and `set_minimized(false)` logs "Unminimizing is ignored on Wayland"
+(xdg-shell has no unminimize). So the old hide-before-grab never removed the editor from the
+screen; the black "Capturing the screen…" window and the editor ended up inside their own
+freeze. The portal's interactive Screenshot picker (KDE ScreenshotDialog) was tried and
+dropped: xdg-desktop-portal-kde logs a QML warning and shows nothing usable.
+
+**W49 — the picker is a fresh process that grabs before it has a window**
+- `capture_region()` (Region button / Ctrl+Shift+R / tray / forwarded `--region`): spawns
+  `current_exe() --pick-region` and closes the editor (`ViewportCommand::Close`). Under
+  Wayland closing the window is the only reliable way to take a window off the screen, and
+  the editor is replaced by a new editor anyway (capture → new document).
+- `--pick-region` (main.rs): takes the single-instance lock with `acquire_waited(4s)` — it
+  retries while the editor is still tearing down and NEVER forwards its argv back into it
+  (that would loop). Then, BEFORE eframe creates any window, it grabs the screen with
+  `capture_full_blocking()`, seeds `seed_region_pick(PickPurpose::Region, screen)` and opens
+  the window borderless fullscreen (`ViewportBuilder::with_fullscreen(true)`), so the first
+  frame is already the frozen desktop overlay.
+- A cold `--region` launch (no editor running) is the picker itself (`pick_mode`) — no
+  editor window is ever created.
+- After the drag the picker process continues as the editor with the region loaded
+  (`finish_region_pick`: crop, autosave, Recent, "Captured region W×H").
+- `single_instance`: new `acquire_waited` + `listen` split (platform crate).
+- Reverted: the transient `Visible(false)`+`Minimized` hack (a one-way ticket on Wayland),
+  and the portal-interactive experiment.
+
+**Live verification (KDE Wayland, 1920×1200)**
+- `snagcraft --pick-region`: screenshot of the screen shows the borderless fullscreen
+  overlay with the frozen desktop, crosshair and "Drag to select a region of the screen —
+  Enter confirm · Esc cancel"; NO SnagCraft window anywhere in the frozen image.
+- Running editor + forwarded `--region`: editor closes (control channel stops at .19 s),
+  picker takes the instance (.23 s), overlay up (.5 s); a drag produced
+  `SnagCraft-2026-12-16-19-57-07.png` 968×808 (824 KB) — vision-checked: a clean crop of the
+  desktop with no SnagCraft window, loaded in the editor with status "Captured region
+  968×808 — auto-saved to …".
+- Tests: w46_region_shot 1/1, w30_pick_hide 3/3 green.
+
+**Known limitation:** the full-screen Capture button on Wayland still grabs the whole screen
+while the editor is visible (winit cannot hide it); same exit-and-helper trick applies there
+next (helper grabs full screen and becomes the editor).
+
+
+### 2026-12-16 — W50: compact flärp with Screenshot + Record, animated fold (in progress)
+
+Loop task (flärpen): compact tab must carry the two actions and the fold/unfold must be slower
+and softer. Implemented in the Rust widget (`widget_ui`, `crates/ui-egui/src/lib.rs`):
+- `WIDGET_FOLDED_SIZE` 58×74 -> **58×116**; the folded tab is now: expander chevron (painted,
+  hover brightens) + **Screenshot** button (painted camera glyph; `capture_full()`, tooltip
+  "Screenshot the whole screen (Print)") + **Record** button (red dot; `start/stop_recording`,
+  tooltip "Record the screen (V to stop)", red outline while recording). No wordmark/dot.
+- Fold/unfold animation: `animate_value_with_time(..., 0.32 s)` + smoothstep, window size
+  interpolated per frame via `InnerSize` (widget_applied is now `Option<(u32,u32)>`),
+  `with_resizable(false)` dropped so the resize is honoured, re-park top-right when the
+  animation settles (`size_of_target`). Radius lerps 14→24.
+- `apply_theme`: `style.animation_time = 0.26` (egui default 1/12 s) — slower, softer
+  transitions everywhere.
+- Build green. Live probe: logs show `floating widget viewport requested w=58 h=116` and
+  `widget_ui painted w=58 h=116 immediate=true` (one-shot info logs left in).
+
+**Blocker found (pre-existing, not W50):** the widget window does NOT appear on the desktop.
+Live screenshots of the whole screen show no widget though `widget_ui` paints. `show_widget`
+is true in settings. Likely the eframe secondary viewport creation fails silently — eframe/
+winit report via the `log` crate and the app only installs `tracing_subscriber`, so nothing
+is printed. Next: bridge log→tracing (or an env_logger), see the creation error, then fix
+(possibly `with_transparent(true)` / window creation on Wayland, or placement below windows).
+No widget test exists in `crates/ui-egui/tests` — add a kittest snapshot for the compact tab.
+
+Queued from rostad (seen in chat): Recents thumbnails should show clearly whether an entry
+is an image or a recording, and recordings should be playable from Recents in the editor.
+
+
+### 2026-12-16 — W51: Recents clarity, in-app playback, desktop audio by default
+
+- **Recents: recordings read as recordings.** Video tiles get a dark circular play chip over the
+  thumbnail (placeholder film or the real ffmpeg thumb) and a red **REC** badge; image tiles keep
+  their extension badge (PNG/JPEG…) in the accent colour. Clicking a recording tile now opens the
+  in-app player instead of `doc.open` (which failed on video files). Tests: w22_recent 6/6
+  (new `a_recording_tile_wears_a_play_chip_and_a_red_rec_badge`, `video_tiles_keep_the_film_placeholder`
+  updated to REC), w28_video_thumbs snapshot refreshed.
+- **In-app playback (`VideoPlayer`)**: `open_player()` probes the file with ffprobe (size +
+  duration), then ffmpeg streams frames (`-re -ss <t> -i … -an -vf scale≤960 -r 30 -f rawvideo
+  -pix_fmt rgba -`) into a bounded `sync_channel(2)` → reader thread wraps each frame as an
+  `RgbaImage` → `poll_player()` uploads the newest frame to an egui texture; a second process
+  plays the audio track (`ffplay -nodisp -autoexit -ss <t>`). Window "Recording: <name>" with
+  the frame, a click/drag seek bar, Play/Pause/Replay, `m:ss / m:ss`, Close/Esc.
+  `--play <file>` CLI opens it straight away (used for the live check).
+  Live verified (KDE Wayland): test clip (testsrc2 + 440 Hz, 8 s) → player window shows the
+  frame; the burned-in timecode read 00:00:02.000 at +2.2 s after launch (i.e. real-time
+  pacing with `-re`; without `-re` it raced to the end in ~2 s). Pause/seek restart the
+  decode from the new offset; ending rewinds to 0 (button reads Play again).
+  First-order sync: video is paced by `-re`, audio by ffplay — they start together but are
+  two processes, so drift is possible on long takes.
+- **Desktop audio ("datorljud")**: `SettingsView.system_audio` now defaults to **true** (a
+  screen recording without system sound is almost always wrong). The engine already wired
+  it through `AudioConfig.system_audio` → ffmpeg `-f pulse -i @DEFAULT_MONITOR@`; verified on
+  this host that `ffmpeg -f pulse -i @DEFAULT_MONITOR@` opens
+  `alsa_output…HiFi__Speaker__sink.monitor` cleanly. Saved settings for this profile flipped
+  to true as well. The checkbox lives in Settings → Recording audio ("System audio (desktop
+  output)").
+- Test clip left in ~/Pictures/SnagCraft/SnagCraft-2026-12-16-20-30-00.mp4 (8 s colour bars +
+  tone) so the player can be tried from Recents.
+
+**Not done this round (queued):** the "tools feel low-res/basic" pass (icon set + drawing
+tool polish), broader UX/menu cleanup, and the widget-viewport visibility blocker from W50
+(eframe log→tracing bridge first).
+
+
+### 2026-12-16 — W52: why the widget never showed (root cause found on KWin Wayland)
+
+- Added a `log` → `tracing` bridge in main.rs (`LogBridge`), so winit/eframe/wgpu
+  messages finally show up (`RUST_LOG=debug` now prints eframe/egui_winit lines). With it:
+  `Creating new viewport "D337" (Some("SnagCraft widget"))`, a surface configured at
+  58×116, no errors — the widget window IS created and painted (`widget_ui painted …`).
+  (tracing-subscriber's `tracing-log` feature was already bridging; the bridge makes it
+  explicit and level-controlled.)
+- KWin's own window list (via `org.kde.KWin /Scripting` + `workspace.windowList()`, read
+  through `journalctl --user`) settles the mystery:
+  `SnagCraft widget | x=931 y=523 58x116 min=false above=false` — the widget is on the
+  desktop, but **centred and behind** the active window. winit 0.30 on Wayland:
+  `set_window_level` (always-on-top) is a no-op, `set_outer_position` is unsupported, so
+  our "park top-right + stay above" never happens. `ViewportCommand::RequestUserAttention`
+  (xdg_activation from winit, token without a serial) does not raise it either — KWin kept
+  `SnagCraft` as the active window. So the widget was buried under the editor/browser all
+  along — not invisible, just unreachable.
+- W50's compact tab layout is now covered by a kittest: `tests/w50_widget_compact.rs`
+  (chevron click unfolds the tab; snapshot `w50_widget_compact.png` shows chevron → camera
+  button → red record button, nothing clipped).
+
+**What a real fix needs (next):** KDE Wayland gives a normal xdg_toplevel neither position
+nor always-on-top. The documented paths are (a) a layer-shell surface (KWin supports
+wlr-layer-shell for panels/overlays) — not reachable through winit/eframe, or (b) run the
+widget in a helper process on **XWayland** (`WINIT_UNIX_BACKEND=x11`), where
+`set_outer_position`, `set_window_level(AlwaysOnTop)` and `set_visible` all work — the
+helper forwards Screenshot/Record clicks to the main app through the single-instance
+socket (`acquire_or_forward(&["--capture"])` etc.). Option (b) fits the existing
+architecture (no new windowing stack) and is the recommended next step.
+
+
+### 2026-12-16 — W53: the floating widget now lives on XWayland (visible, top-right, always-on-top)
+
+W52 established that a Wayland xdg_toplevel from winit can be neither positioned nor kept on
+top. W53 implements the helper-process route:
+
+- `snagcraft --widget-float` (main.rs): a second, tiny eframe app (`WidgetShell`) showing ONLY
+  `widget_ui(...)`. The main app spawns it from `Shell::sync_widget_helper()` with
+  `.env_remove("WAYLAND_DISPLAY")`, so winit picks the X11/XWayland backend — where
+  `set_outer_position`, `set_window_level(AlwaysOnTop)` and `set_visible` all work. The helper
+  viewport is created transparent, undecorated, `WindowLevel::AlwaysOnTop`; `widget_ui`'s
+  existing InnerSize/OuterPosition commands then park it at the screen's top-right
+  (1846,16 on 1920×1200) and drive the fold/unfold animation (58×116 ↔ 304×60).
+- On Wayland the main app sets `app.widget_external = true` and skips its own in-process widget
+  viewport (`floating_widget()` returns early). On X11/Windows/macOS the in-process viewport is
+  unchanged.
+- Clicks are forwarded over the single-instance socket: `SnagCraftApp.widget_remote` is true in
+  the helper; `capture_full` / `capture_region` / `start_recording` / `stop_recording` call
+  `widget_forward(&["--capture" | "--region" | "--record" | "--stop-record"])`
+  (`snagcraft_platform::acquire_or_forward`), and the widget's × sends `--hide-widget`.
+  `handle_launch_args` gained `--record`, `--stop-record`, `--pause-record`, `--hide-widget`.
+- `sync_widget_helper` spawns the helper when `show_widget` is on and kills it when off
+  (called from both `Shell::ui` and `Shell::logic`). Helper stderr is inherited so its logs land
+  in the main app log.
+
+**Live verification (KDE Wayland 1920×1200)**
+- Main app + helper both running; `xdotool search --name "SnagCraft widget"` finds the XWayland
+  window at Position 1846,16, Geometry 58×116; a screenshot crop of the top-right corner shows
+  the dark rounded tab with chevron → camera button → red record button.
+- Clicking the chevron unfolds it: window becomes 304×60 at (1616,16), buttons Full / Region /
+  Rec / » / × visible in a screenshot (fold animation sizes driven by the helper).
+- Clicking the camera button in the compact tab produced a new capture in ~/Pictures/SnagCraft
+  (SnagCraft-2026-12-16-20-18-58.png) a few seconds later — the forward + main-app capture path
+  works end-to-end.
+- `cargo test -p snagcraft-ui-egui --test w50_widget_compact` 2/2 green.
+
+**Known odds and ends:** if the main app exits first the helper stays until killed (no
+main-watchdog yet); the helper's Rec button doesn't mirror the main app's recording state
+(it just forwards). Also noted: winit/eframe reject `std::env::set_var` under `forbid(unsafe_code)`,
+hence env stripping happens on the Command instead.
+
+
+### 2026-12-16 — W54: toolbar/tool-icon polish (first pass on "verktygen känns lågupplösta")
+
+Critiqued the toolbar from the w29 snapshot (2× zoom): 28 px buttons with tiny icons, mixed
+1.2–3.0 px strokes, and Blur/Bucket/Brush/Spotlight/Highlighter hard to tell apart.
+Changes in `crates/ui-egui/src/lib.rs`:
+- `tool_button` 28→30 px; `icon()` now uses one optical grid (`s = width * 0.29`) and one
+  stroke weight (1.7 px) plus a `soft` ink (45 %) for secondary fills.
+- Rewritten glyphs: Select = filled pointer (triangle + stem); Arrow = filled triangular head;
+  Blur = solid core + soft ring; Bucket = upright pail with arched handle; Brush = barrel +
+  filled nib; Spotlight = cone onto a brighter lit pool (0.55); Highlighter = chisel marker
+  over a soft band.
+- w29 toolbar snapshot + w22 recent snapshot refreshed; `w29_toolbar` 2/2, `w50_widget_compact`
+  2/2, `w22_recent` 6/6 green.
+
+**What the zoom review says still needs work** (next icon pass): Blur still reads like a
+target/radio button; Spotlight's pool is not clearly a light source; Brush and Highlighter are
+both diagonal slashes and need clearly different silhouettes (e.g. freehand squiggle for the
+pen, wide chisel-band for the highlighter). Also worth doing: group separators between tool
+families and moving the ~150 px of slack in the toolbar row into a clearer group layout.
+
+
+### 2026-12-16 — W55: icon pass 2 + toolbar groups + widget helper watchdog
+
+Icons (continuing W54's critique):
+- Blur: no more target/radio look — a sharp line dissolving into dashes and dots (decreasing
+  sharpness).
+- Bucket: upright pail with arched handle.
+- Brush: freehand sine squiggle (clearly different from the highlighter).
+- Highlighter: WIDE chisel stroke (s*0.62) over a soft band.
+- Spotlight: small lamp circle casting three diverging rays (the filled ink "pool" read as a
+  dark shadow; changed after a zoom review).
+- Toolbar row: thin separators group the tools 2 | 8 | 2 (pick/crop | annotate | feedback)
+  when `Tool::ALL` is laid out — the loop inserts a separator before Arrow and Callout.
+- Snapshots refreshed with `UPDATE_SNAPSHOTS=1` (w29_toolbar_fit, w22_recent_active);
+  w29_toolbar 2/2, w22_recent 6/6, w50_widget_compact 2/2 green. Zoom review: row now ~7/10
+  (pointer, marquee, arrow, T, shape, squiggle, bubble, step, magnifier read instantly;
+  blur/bucket/highlighter are acceptable with tooltips).
+
+Widget helper watchdog (the W53 leftover):
+- `snagcraft_platform::instance_alive()` (unix: probes the single-instance socket) and
+  `WidgetShell::ui` wakes every 2 s (`request_repaint_after`) and sends
+  `ViewportCommand::Close` when the main app's socket is gone.
+- Live: main + helper (2 procs) → kill main → 0 procs within 6 s → relaunch → 2 procs and the
+  widget window present again.
+
+Remaining in the widget: the helper's Rec button still doesn't mirror the main app's
+recording state (it only forwards `--record`).
+
+
+### 2026-12-16 — W56: widget helper mirrors recording state + helper respawn; AlwaysOnTop finding
+
+- `SnagCraftApp::remote_recording` (new field) is folded into `recording()`; the expanded widget
+  branch now shows the stop square when `rec.active || remote_recording`, and only offers
+  Pause when the local engine actually owns the take (`rec.active`).
+- Shared state: `widget.state` beside settings.json, written by the main app's
+  `sync_widget_state()` (called from `ui` and `logic`) whenever `recording()` flips; the
+  helper reads it every 400 ms wake (its repaint cadence also dropped from 2 s to 400 ms).
+- `sync_widget_helper()` now reaps a dead helper (`try_wait`) so it respawns instead of
+  staying `Some(dead child)` forever.
+- New gate `w56_widget_remote_rec` (2/2 green): idle helper offers Full/Region/Rec; with
+  `remote_recording` those labels are gone and the snapshot `w56_widget_remote_rec.png` shows
+  the red stop square + live dot + ×. `w50_widget_compact` 2/2 still green.
+- Live: main + helper = 2 procs, `widget.state` = "0" at rest; killing the main app still
+  takes the helper down via the W55 socket watchdog.
+
+**Finding for the next pass (not fixed yet):** `xprop -id <helper window> _NET_WM_STATE` is
+EMPTY — winit 0.30 on X11 does not apply `ViewportBuilder::with_window_level(AlwaysOnTop)`,
+so the floating widget sits at normal stacking and the focused window (the Hermes desktop
+window in the live test) covers it at 1846,16. Fix options, in order of preference:
+1. send the EWMH `_NET_WM_STATE` add `_NET_WM_STATE_ABOVE` client message after map
+   (x11rb is already in the lockfile via winit; or depend on `wmctrl -r <win> -b add,above`
+   in the helper at first frame — wmctrl is NOT currently installed);
+2. override-redirect window (winit `WindowAttributesExtX11::with_override_redirect`) — keeps
+   it above managed windows, but then no WM move/interaction.
+Also note: probing the instance socket every 400 ms opens a connection each time; the accept
+loop logs/drops the empty probe, which is harmless but noisy — consider a dedicated ping.
+
+
+### 2026-12-16 — W57: widget always-on-top (fixes W56 finding) + fold re-park + live click-through verified
+
+- Always-on-top: eframe/winit sends the creation-time `AlwaysOnTop` hint before the window is
+  mapped and KWin drops it (`_NET_WM_STATE` was empty). `WidgetShell::ui` now re-sends
+  `ViewportCommand::WindowLevel(AlwaysOnTop)` at frame 2 (post-map); `xprop` then shows
+  `_NET_WM_STATE_ABOVE, _NET_WM_STATE_STAYS_ON_TOP`. The widget is visible on top of the
+  focused Hermes window at 1846,16.
+- Fold re-park bug (found live): the re-park condition compared the PREVIOUS applied size to
+  `size_of_target`, so folding left the tab at the expanded pill's left edge (1616,16 instead
+  of 1846,16). Now it re-parks when the NEW size equals the target. Live: compact 58×116 at
+  1846,16 → expand 304×60 at 1600,16 (= 1920 − 304 − 16) → fold 58×116 at 1846,16.
+- Click-through now verifiable with xdotool on the real desktop:
+  - chevron (1875,34) unfolds; "»" (1858,47) folds; × hides the widget
+    (`--hide-widget` → show_widget=false → helper killed; verified).
+  - With `widget.state=1` the expanded pill is captured live as red stop square + red live
+    dot + ×, no Full/Region/Rec (matches the W56 snapshot).
+- Note: `show_widget` was found flipped to false between runs twice (once by the accidental
+  × click); when the widget "disappears", check settings.json show_widget first.
+- Cosmetic leftover: the helper's X11 window shows a dark rectangular backing around the
+  rounded pill (transparency not reaching the X11 surface) — next pass: check
+  `with_transparent(true)` on the X11 visual / shadow fill.
+
+
+### 2026-12-16 — W58: true transparency on the widget + slower/softer fold (0.45 s)
+
+- Dark rectangle around the rounded pill (W57 leftover): eframe's default
+  `App::clear_color` is `rgba(12,12,12,180)`, which on the transparent X11 helper window painted
+  an opaque slab behind the pill. `WidgetShell::clear_color` now returns `[0,0,0,0]`. Verified
+  from a fresh screen capture: desktop/window content shows through all four rounded corners,
+  no rectangular backing.
+- Fold animation slowed 0.32 s → 0.45 s (smoothstep, same cubic radius lerp). Sampled live on
+  the X11 window while unfolding: 178×89 → 267×68 → 304×60 (≈0.35–0.45 s), and folding:
+  161×93 → 66×114 → 58×116, re-parked at 1846,16.
+- Tests: w50_widget_compact 2/2, w56_widget_remote_rec 2/2 green; widget still ABOVE and
+  click-through verified again (expand → 1600,16 304×60, fold → 1846,16 58×116).
+
+Observation: `show_widget` was false again at the start of this pass, with the main app gone
+(log shows a normal "control channel stopped accepting" exit, no panic) — looks like an
+external hide/quit (tray or user), not a crash. Restored `show_widget=true` for testing.
+
+
+### 2026-12-16 — W59: tests moved to the Hermes Bot Screen (:20) + in-process widget clear color
+
+- rostad asked for GUI tests to run on the Bot Screen instead of his real seat. Started it
+  (`hermes computer-use screen start` → running on DISPLAY :20, 1440x900 Xfce) and run
+  `snagcraft --control 8767` there with the FULL bot env from `~/.hermes/bot-desktop/env`
+  (DISPLAY, XAUTHORITY, DBUS_SESSION_BUS_ADDRESS, XDG_*; WAYLAND_DISPLAY unset → pure X11).
+  His seat instance was stopped; nothing runs on :0 any more from the loop.
+- Pitfall found the hard way: launching with only DISPLAY/XAUTHORITY leaves the user's
+  DBUS_SESSION_BUS_ADDRESS, so portal capture/recording asks HIS session and `snagcraft-cli
+  capture` produced a 1920x1200 shot of his screen. Always source the bot env file; grab the
+  bot screen with `ffmpeg -f x11grab -video_size 1440x900 -i :20 -frames:v 1 out.png`.
+- On :20 (pure X11) the app uses the in-process floating widget viewport (widget_external is
+  Wayland-only): "SnagCraft widget" 58x116 at 1366,28, editor 1100x760 at 6,71 — both from
+  xdotool on :20.
+- Code: `Shell::clear_color` now returns `[0,0,0,0]` while the in-process widget viewport is
+  up (`widget_shown && !widget_external`); previously eframe's rgba(12,12,12,180) clear painted
+  a dark slab behind the rounded pill on ARGB-capable X11 (same bug as W58 for the helper).
+- Note: the bot desktop runs `xfwm4 --compositor=off` (xfconf `use_compositing=false`), so
+  ARGB transparency shows as BLACK there — the dark rectangle seen in bot-screen grabs is an
+  environment artifact, not the app (KDE on the real seat composites it correctly, W58 proof).
+  Enable compositing on :20 if faithful transparency previews are needed later.
+- Tests: w50_widget_compact 2/2, w56_widget_remote_rec 2/2 green.
+
+
+### 2026-12-16 — W60: X11 grab fallback (no portal) + region handover fix; region capture verified on Bot Screen
+
+- `crates/capture`: new `x11_fallback` / `x11_grab_full` (x11rb 0.13, `GetImage` on the default
+  root window, BGRX→RGBA). `capture_full()` falls back to it when the portal is unavailable on a
+  plain X11 session (`WAYLAND_DISPLAY` unset, `DISPLAY` set); Wayland never falls back, and
+  user cancel/timeout stay final. On the bot desktop (Xfce on Xvnc, no xdg-desktop-portal
+  service) `snagcraft-cli capture` now returns the real 1440x900 screen instead of
+  `No such interface org.freedesktop.portal.Screenshot`.
+- Region picker from the IN-PROCESS widget (X11 path) failed to hand over: two bugs found
+  live on :20.
+  1. `capture_region` sent `ViewportCommand::Close` with `send_viewport_cmd` (current
+     viewport = the widget child viewport) → editor stayed open and the picker sat behind it.
+     Now `send_viewport_cmd_to(ViewportId::ROOT, Close)`.
+  2. The close guard cancelled the close (hide-to-widget / dirty doc) and kept the instance
+     socket, so the picker logged "previous instance never released … .sock". Now
+     `force_quit = true` before the handover Close.
+- End-to-end on Bot Screen :20 (pure X11): widget chevron → expanded 304×60 @1120,28 →
+  Region → editor exits, picker grabs via X11 fallback → fullscreen 1440×900 borderless
+  overlay (frozen desktop, no SnagCraft windows in it) → xdotool drag 150,150→650,450 →
+  auto-saved `~/Pictures/SnagCraft/SnagCraft-2026-12-16-20-54-13.png` = **500×300**, picker
+  becomes the editor (1100×760 @6,71) with the compact widget back at 1366,28.
+- Tests: snagcraft-capture 59 pass/7 ignored; w46_region_shot 1/1; w30_pick_hide 3/3.
+
+
+### 2026-12-16 — W61: recordings were missing from Recent (found live) + playback from Recents verified on Bot Screen
+
+- Live on :20: the Recent strip showed only PNG tiles (12 images), the three recordings in
+  ~/Pictures/SnagCraft never appeared — `recent::scan_recent` filtered with
+  `is_recent_image` (image extensions only), so the REC tiles / play chip / in-app player that
+  W51 built were unreachable from the strip. Fix: new `recent::is_recent_item` (image OR
+  `is_video_container`, regular file) used by `scan_recent`; unit test now asserts the mp4 is
+  listed (newest-first with age()).
+- `w28_video_thumbs` snapshot was stale since the W54/W55 toolbar changes; refreshed with
+  `UPDATE_SNAPSHOTS=1` → 2/2 green; w22_recent 6/6. (Two `snagcraft_io::ocr` unit tests fail in
+  this env — tesseract data, unrelated to recents.)
+- Live end-to-end on Bot Screen :20 (new binary): Recent (12) at (783,89) opens the strip →
+  tiles 8 and 9 are **REC** with play chip (20:05 color bars, 19:59) → clicking tile 8 opens
+  the in-editor player: title `Recording: SnagCraft-2026-12-16-20-30-00.mp4`, color bars with
+  burned-in timecode, `Pause` + timeline at ~25%, timecode `0:02 / 0:08`, status bar
+  `Playing /home/rostad/Pictures/SnagCraft/SnagCraft-2026-12-16-20-30-00.mp4`.
+
+
+### 2026-12-17 — W62: X-to-tray fixed (Wayland) + horizontal compact widget
+
+Two user-reported bugs:
+
+1. **X didn't close/minimize to tray.** Root cause: the close guard hides the editor with
+   `ViewportCommand::Visible(false)`, which winit makes a NO-OP on Wayland — so on rostad's
+   KDE seat the X button looked dead. Fix (`hide_main`/`show_main`):
+   - Wayland: hide = `Minimized(true)` (the one hide lever Wayland has); show = `Visible(true)`
+     + `Minimized(false)` + `RequestUserAttention(Critical)` (xdg_activation — KWin restores &
+     focuses a minimized window on activation). X11 keeps `Visible(false/true)`.
+   - Both methods now send their viewport commands with `send_viewport_cmd_to(ViewportId::ROOT,
+     …)` so they work even when invoked from the widget child viewport (the widget's × restores
+     a hidden editor). A bare `send_viewport_cmd` there hit the widget, not the editor — found
+     live: after X hid the editor, the widget × failed to bring it back until ROOT-targeted.
+   - Live on Bot Screen :20 (X11): X hides editor (widget stays, app alive) → expand widget → ×
+     hides widget AND restores the editor (1100×760 @6,71). Wayland minimize/activate path is
+     logic-verified against winit 0.30.13 (set_visible no-op, set_minimized(false) ignored).
+
+2. **Compact widget was vertical, expanded horizontal.** `WIDGET_FOLDED_SIZE` 58×116 → **116×58**;
+   the compact tab is now one horizontal row — left-pointing chevron («) + Screenshot + Record —
+   same orientation as the expanded bar, so unfolding only grows the width (no 90° flip) and the
+   fold animation is a pure width lerp. Chevron points left because the bar grows leftward.
+   w50 test + snapshot updated (chevron center now (17,29)); w50 2/2, w56 2/2, w22 6/6,
+   w30 3/3, w46 1/1 green. Live: compact 116×58 @1308,28 → expand 304×60 @1120,28.
+
+Note: the Bot Screen had stopped between wakeups (env file gone, :20 unreachable); restarted it
+with `hermes computer-use screen start` before testing.
+
+
+### 2026-12-17 — W63: startup canvas = screen resolution, bigger/friendlier toolbar, region arms Crop
+
+- **Startup blank canvas = the user's screen resolution.** New `startup_screen_canvas` flag set by
+  the desktop shell; on the first frame, if the doc is still the pristine 1000×640 blank, it is
+  re-created at `monitor_size × pixels_per_point`. Verified live on Bot Screen :20 → **1440×900**
+  (on rostad's 1920×1200 seat it will be 1920×1200). Captures/opens/annotations are untouched.
+- **Region capture arms the Crop tool** (`capture_region` sets `tool = Crop`) — fixes two
+  regressions the full suite caught (PrintScreen + tray-hotkey tests expected Crop).
+- **Bigger, friendlier toolbar:** action buttons padding (9,5), font 13, corner radius 8, hover
+  expansion 1.0; tool buttons 30→32 with rounder corners. All 13 tools still fit at 1100 (fit test
+  green) and the File/Capture dropdowns open correctly.
+- **Wayland X-to-tray (W62)** retained: hide = Minimized(true) on Wayland (Visible(false) is a winit
+  no-op there), show = Visible(true)+Minimized(false)+xdg_activation; commands ROOT-targeted so the
+  widget's × can restore a hidden editor. `close_request_hides_to_the_tray` test now accepts either
+  Visible(false) or Minimized(true) (platform-aware, env-robust).
+
+**Deferred (not in this push): File at the top-LEFT.** Moving the File/Capture menus to the far left
+(the user's ask) broke their dropdown opening in headless kittest in every layout variant tried
+(menus-last in right-to-left, a separate left region, and a single left-to-right pass): the click
+lands but the popup never appears in the accessibility tree, while the original right-to-left layout
+(menus before the tools ScrollArea) opens them fine. One intermediate version opened the menu live on
+the Bot Screen but not in kittest — unresolved. To keep this push working, the toolbar keeps the
+proven right-to-left layout (File/Capture are dropdowns on the action side). Next round: isolate why
+the menu popup fails when the menus are leftmost (likely the tools ScrollArea interaction or popup
+layer ordering) and then move File to the top-left.

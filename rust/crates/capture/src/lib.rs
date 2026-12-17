@@ -31,6 +31,10 @@ use thiserror::Error;
 /// Hard cap on how long the screenshot portal may take before we give up.
 pub const PORTAL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Budget for establishing the session-bus connection itself.
+#[cfg(target_os = "linux")]
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Budget for the *interactive* fallback: the user answers a real dialog, so
 /// give them the same time as the ScreenCast picker (`scrolling/source.rs`).
 pub const PORTAL_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -38,6 +42,13 @@ pub const PORTAL_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 /// W43: startup diagnostic — log the D-Bus session environment and probe the
 /// portal connection so a wrong/unreachable bus is visible in the portal log.
 /// The env is logged synchronously; the connection probe runs off-thread.
+///
+/// W46: RAW zbus calls only on the probe's own connection. Never build an
+/// ashpd `Proxy` here: ashpd caches its connection in a process-global
+/// `OnceLock`, and a connection created inside this throwaway runtime dies
+/// when the runtime drops — every later portal call in the process (Screenshot,
+/// the ScreenCast window picker, GlobalShortcuts) then hangs until its
+/// timeout. That was the "no screenshots, no window picker, no hotkeys" bug.
 #[cfg(target_os = "linux")]
 pub fn diagnose_portal_at_startup() {
     let dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_else(|_| "<unset>".into());
@@ -54,7 +65,6 @@ pub fn diagnose_portal_at_startup() {
             }
         };
         runtime.block_on(async {
-            use ashpd::desktop::screencast::Screencast;
             use ashpd::zbus::Connection;
             let conn = match tokio::time::timeout(Duration::from_secs(8), Connection::session()).await {
                 Ok(Ok(c)) => c,
@@ -76,24 +86,6 @@ pub fn diagnose_portal_at_startup() {
                 &("org.freedesktop.portal.ScreenCast", "version"))).await;
             portal_log(&format!("STARTUP PROBE Properties.Get(version): {}", match get {
                 Ok(Ok(_)) => "OK".to_string(), Ok(Err(e)) => format!("ERR {e}"), Err(_) => "TIMEOUT".to_string() }));
-            // 3) full ashpd proxy build
-            let sc = tokio::time::timeout(Duration::from_secs(8), Screencast::new()).await;
-            portal_log(&format!("STARTUP PROBE Screencast::new(): {}", match sc {
-                Ok(Ok(_)) => "OK".to_string(), Ok(Err(e)) => format!("ERR {e}"), Err(_) => "TIMEOUT".to_string() }));
-            // 4) the actual Screenshot method, WITHOUT hiding the window — isolates
-            //    the hide/settle dance from the Screenshot call + Response signal.
-            use ashpd::desktop::screenshot::Screenshot;
-            let shot = tokio::time::timeout(Duration::from_secs(15),
-                Screenshot::request().interactive(false).send()).await;
-            match shot {
-                Ok(Ok(req)) => {
-                    let detail = req.response().map(|s| s.uri().as_str().to_string())
-                        .unwrap_or_else(|e| format!("response err {e}"));
-                    portal_log(&format!("STARTUP PROBE Screenshot(no hide): OK {detail}"));
-                }
-                Ok(Err(e)) => portal_log(&format!("STARTUP PROBE Screenshot(no hide): ERR {e}")),
-                Err(_) => portal_log("STARTUP PROBE Screenshot(no hide): TIMEOUT 15s"),
-            }
         });
     });
 }
@@ -167,10 +159,70 @@ pub async fn capture_full() -> Result<Surface, CaptureError> {
                 error = %err,
                 "non-interactive screenshot refused; retrying with the portal dialog"
             );
-            portal_screenshot(true).await
+            match portal_screenshot(true).await {
+                Ok(surface) => Ok(surface),
+                Err(err) => x11_fallback(err),
+            }
         }
-        Err(err) => Err(err),
+        Err(err) => x11_fallback(err),
     }
+}
+
+/// W60: plain X11 sessions without a reachable xdg-desktop-portal (Xfce on a
+/// VNC desktop, minimal WMs) — grab the root window directly with XGetImage.
+/// Wayland sessions never fall back: an X11 grab there would only see XWayland
+/// clients. A user cancel and a portal timeout are final, as before.
+#[cfg(target_os = "linux")]
+fn x11_fallback(portal_err: CaptureError) -> Result<Surface, CaptureError> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("DISPLAY").is_none()
+        || matches!(portal_err, CaptureError::Cancelled | CaptureError::Timeout)
+    {
+        return Err(portal_err);
+    }
+    match x11_grab_full() {
+        Ok(surface) => {
+            tracing::info!("screen grabbed through X11 (portal unavailable)");
+            Ok(surface)
+        }
+        Err(err) => {
+            tracing::warn!(portal = %portal_err, x11 = %err, "screen grab failed");
+            Err(portal_err)
+        }
+    }
+}
+
+/// W60: XGetImage on the default root window, converted from BGRX to RGBA.
+#[cfg(target_os = "linux")]
+fn x11_grab_full() -> Result<Surface, CaptureError> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
+    let (conn, screen_num) = x11rb::connect(None)
+        .map_err(|err| CaptureError::Io(format!("x11 connect: {err}")))?;
+    let screen = &conn.setup().roots[screen_num];
+    let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
+    if !dims_ok(w as u32, h as u32) {
+        return Err(CaptureError::Io(format!(
+            "x11 screen is {w}x{h}, outside the supported range"
+        )));
+    }
+    let reply = conn
+        .get_image(ImageFormat::Z_PIXMAP.into(), screen.root, 0, 0, w, h, !0)
+        .map_err(|err| CaptureError::Io(format!("x11 get_image: {err}")))?
+        .reply()
+        .map_err(|err| CaptureError::Io(format!("x11 get_image reply: {err}")))?;
+    let bpp = reply.data.len() / (w as usize * h as usize);
+    if !(3..=4).contains(&bpp) {
+        return Err(CaptureError::Io(format!(
+            "x11 image has {bpp} bytes per pixel"
+        )));
+    }
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for px in reply.data.chunks_exact(bpp) {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    Surface::from_raw(w as u32, h as u32, rgba)
+        .ok_or_else(|| CaptureError::Io("x11 grab buffer mismatch".into()))
 }
 
 /// Whether a failed non-interactive attempt deserves the interactive retry.
@@ -184,6 +236,7 @@ fn retry_interactive(err: &CaptureError) -> bool {
 #[cfg(target_os = "linux")]
 async fn portal_screenshot(interactive: bool) -> Result<Surface, CaptureError> {
     use ashpd::desktop::screenshot::Screenshot;
+    use ashpd::zbus::Connection;
 
     let budget = if interactive {
         PORTAL_INTERACTIVE_TIMEOUT
@@ -191,10 +244,37 @@ async fn portal_screenshot(interactive: bool) -> Result<Surface, CaptureError> {
         PORTAL_TIMEOUT
     };
     portal_log(&format!("request sent (interactive={interactive})"));
-    let request = Screenshot::request().interactive(interactive).send();
+    // W46: open our own session connection, timed and logged separately, so a
+    // hang can be attributed: D-Bus connect vs. the portal round trip itself.
+    let conn = match tokio::time::timeout(CONNECT_TIMEOUT, Connection::session()).await {
+        Err(_) => {
+            portal_log("session connection timed out after 5s");
+            return Err(CaptureError::Timeout);
+        }
+        Ok(Err(err)) => {
+            portal_log(&format!("session connection failed: {err}"));
+            return Err(CaptureError::Portal(err.to_string()));
+        }
+        Ok(Ok(conn)) => conn,
+    };
+    portal_log(&format!(
+        "session connection ok ({})",
+        conn.unique_name()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "<none>".into())
+    ));
+    let sent_at = std::time::Instant::now();
+    let request = Screenshot::request()
+        .connection(Some(conn))
+        .interactive(interactive)
+        .send();
     let response = match tokio::time::timeout(budget, request).await {
         Err(_) => {
-            portal_log(&format!("timed out after {}s", budget.as_secs()));
+            portal_log(&format!(
+                "timed out after {}s (method+response waited {} ms)",
+                budget.as_secs(),
+                sent_at.elapsed().as_millis()
+            ));
             return Err(CaptureError::Timeout);
         }
         Ok(Err(err)) => {
@@ -202,7 +282,13 @@ async fn portal_screenshot(interactive: bool) -> Result<Surface, CaptureError> {
             portal_log(&format!("request failed: {mapped}"));
             return Err(mapped);
         }
-        Ok(Ok(response)) => response,
+        Ok(Ok(response)) => {
+            portal_log(&format!(
+                "portal answered in {} ms",
+                sent_at.elapsed().as_millis()
+            ));
+            response
+        }
     };
 
     let shot = match response.response() {
@@ -309,6 +395,7 @@ pub fn capture_full_blocking() -> Result<Surface, CaptureError> {
 pub fn capture_full_blocking() -> Result<Surface, CaptureError> {
     capture_full_native()
 }
+
 
 /// W25: one connected output, as the in-app monitor picker lists it.
 ///

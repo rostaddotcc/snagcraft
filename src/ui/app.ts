@@ -30,6 +30,7 @@ import {
   type ExportSettings,
   type RecFormat,
   type DefaultToolStatus,
+  type WidgetRulesStatus,
   type HotkeyBackend,
   type HotkeyStatus,
   type Theme,
@@ -1723,6 +1724,24 @@ export function mountApp(root: HTMLElement): void {
       isDefault: src.isDefault === true,
       canRestore: src.canRestore === true,
       command: typeof src.command === "string" ? src.command : "",
+      detail: typeof src.detail === "string" ? src.detail : "",
+    };
+  }
+
+  /** Defensive read of the widget-placement (KWin rule) payload. */
+  function normalizeWidgetRules(raw: unknown): WidgetRulesStatus {
+    const src = (raw ?? {}) as {
+      supported?: unknown;
+      desktop?: unknown;
+      installed?: unknown;
+      canRestore?: unknown;
+      detail?: unknown;
+    };
+    return {
+      supported: src.supported === true,
+      desktop: typeof src.desktop === "string" ? src.desktop : "",
+      installed: src.installed === true,
+      canRestore: src.canRestore === true,
       detail: typeof src.detail === "string" ? src.detail : "",
     };
   }
@@ -5157,6 +5176,12 @@ export function mountApp(root: HTMLElement): void {
       normalizeDefaultTool(await invoke("set_default_screenshot_tool")),
     restoreDefaultTool: async () =>
       normalizeDefaultTool(await invoke("restore_default_screenshot_tool")),
+    // Widget placement (KDE Wayland): one KWin window rule keeps the widget
+    // above other windows and remembers its position. The panel owns the
+    // confirmation + remove UI; the backend owns the backup/restore.
+    getWidgetRulesStatus: async () => normalizeWidgetRules(await invoke("widget_rules_status")),
+    setWidgetRules: async () => normalizeWidgetRules(await invoke("set_widget_rules")),
+    restoreWidgetRules: async () => normalizeWidgetRules(await invoke("restore_widget_rules")),
     // File → Check for updates… without the menu: same backend command, and the
     // panel gets the one-line answer for its inline note.
     checkForUpdates: () => checkForUpdates(true),
