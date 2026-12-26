@@ -2877,3 +2877,15 @@ Fix (three layers):
 
 Live-verified on Bot Screen: the auto-saved capture now contains ONLY the desktop — no editor, no
 widget flap (vision-confirmed); both windows return afterwards. capture 59 passed / 7 ignored.
+
+### 2026-12-26 — W82: recording playback from Recents verified end-to-end
+
+Re-verified the old loop ask "can recordings made from Recents play back in the editor" after all the
+W74–W81 changes. New gate `w82_playback`: generates a real mp4 (ffmpeg testsrc2), opens it via
+`open_player`, and asserts a decoded frame lands in the player texture with no error; rendered snapshot
+shows the "Recording: clip.mp4" dialog with the decoded colour-bar frame, seek bar, Pause (playing),
+time 0:00/0:02 and Close. Vision-confirmed. (No committed snapshot: the decoded testsrc2 frame is time-dependent and would make the gate flaky.)
+
+Note: the decode thread needs real wall-clock time, so the gate sleeps 50 ms between harness steps
+(kittest steps alone run faster than ffmpeg startup). Live Recents-strip clicks on the Bot Screen were
+coordinate-fiddly; the playback path itself is gate- + snapshot-verified.
