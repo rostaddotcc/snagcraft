@@ -2889,3 +2889,12 @@ time 0:00/0:02 and Close. Vision-confirmed. (No committed snapshot: the decoded 
 Note: the decode thread needs real wall-clock time, so the gate sleeps 50 ms between harness steps
 (kittest steps alone run faster than ffmpeg startup). Live Recents-strip clicks on the Bot Screen were
 coordinate-fiddly; the playback path itself is gate- + snapshot-verified.
+
+### 2026-12-26 — W83: Snipping-Tool protractor overlay
+
+Added the protractor as a mode of the straight-edge overlay (`ruler_protractor`): a translucent
+semicircle with degree ticks every 10° (longer every 30°) and an accent diameter as the drawing edge.
+Drag to move, scroll to rotate (same machinery as the ruler); Brush strokes snap to the flat diameter
+(`ruler_snap` edge offset 0 in protractor mode). Rail gains a "Protractor" checkbox beside "Ruler".
+New gate `w83_protractor` (snap collinear on the diameter) + rendered snapshot, vision-confirmed
+(semicircle + ticks + blue diameter + straight red stroke). ui-egui suite 0 FAILED after refresh.

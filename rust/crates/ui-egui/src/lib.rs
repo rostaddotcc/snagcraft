@@ -1145,6 +1145,8 @@ pub struct SnagCraftApp {
     /// Snipping-Tool ruler overlay: a movable/rotatable straight-edge that
     /// Brush strokes snap to while enabled.
     pub ruler_on: bool,
+    /// W83: protractor mode of the straight-edge overlay (semicircle + degrees).
+    pub ruler_protractor: bool,
     pub ruler_center: Point,
     pub ruler_angle: f32,
     pub ruler_len: f32,
@@ -1350,6 +1352,7 @@ impl SnagCraftApp {
             stamp_pending: None,
             stamp_size: 48.0,
             ruler_on: false,
+            ruler_protractor: false,
             ruler_center: Point::new(500.0, 320.0),
             ruler_angle: 0.0,
             ruler_len: 600.0,
@@ -4184,8 +4187,9 @@ impl SnagCraftApp {
     /// Project `p` onto the ruler's lower drawing edge (clamped to its length).
     fn ruler_snap(&self, p: Point) -> Point {
         let (d, n) = self.ruler_dirs();
-        let ex = self.ruler_center.x + n.x * self.ruler_thick / 2.0;
-        let ey = self.ruler_center.y + n.y * self.ruler_thick / 2.0;
+        let off = if self.ruler_protractor { 0.0 } else { self.ruler_thick / 2.0 };
+        let ex = self.ruler_center.x + n.x * off;
+        let ey = self.ruler_center.y + n.y * off;
         let t = ((p.x - ex) * d.x + (p.y - ey) * d.y)
             .clamp(-self.ruler_len / 2.0, self.ruler_len / 2.0);
         Point::new(ex + d.x * t, ey + d.y * t)
@@ -7081,6 +7085,11 @@ fn settings_button(ui: &mut egui::Ui) -> Response {
 fn ruler_toggle(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
     ui.checkbox(&mut app.ruler_on, "Ruler")
         .on_hover_text("Straight-edge: drag the band to move it, scroll over it to rotate. Brush strokes snap to its edge.");
+    ui.checkbox(&mut app.ruler_protractor, "Protractor")
+        .on_hover_text("Semicircle protractor: drag to move, scroll to rotate. Brush snaps to its flat edge.");
+    if app.ruler_protractor {
+        app.ruler_on = true;
+    }
     if app.ruler_on {
         ui.label(
             egui::RichText::new(format!("{:.0}\u{b0}", app.ruler_angle.to_degrees()))
@@ -10013,7 +10022,44 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 ui.painter()
                     .extend(Shape::dashed_line(&corners, Stroke::new(1.5, ACCENT), 6.0, 4.0));
             }
-            if app.ruler_on {
+            if app.ruler_on && app.ruler_protractor {
+                let (d, n) = app.ruler_dirs();
+                let r = app.ruler_len / 2.0;
+                let at = |a: f32, rad: f32| {
+                    to_screen(Point::new(
+                        app.ruler_center.x + d.x * a.cos() * rad - n.x * a.sin() * rad,
+                        app.ruler_center.y + d.y * a.cos() * rad - n.y * a.sin() * rad,
+                    ))
+                };
+                let mut poly = vec![at(std::f32::consts::PI, r)];
+                let mut a = 0.0f32;
+                while a <= std::f32::consts::PI {
+                    poly.push(at(a, r));
+                    a += std::f32::consts::PI / 36.0;
+                }
+                poly.push(at(0.0, r));
+                ui.painter().add(Shape::convex_polygon(
+                    poly,
+                    Color32::from_white_alpha(70),
+                    Stroke::new(1.0, Color32::from_black_alpha(90)),
+                ));
+                // Degree ticks every 10 degrees along the arc.
+                let mut deg = 0;
+                while deg <= 180 {
+                    let a = (deg as f32).to_radians();
+                    let long = deg % 30 == 0;
+                    ui.painter().line_segment(
+                        [at(a, r), at(a, r * if long { 0.86 } else { 0.93 })],
+                        Stroke::new(1.0, Color32::from_black_alpha(120)),
+                    );
+                    deg += 10;
+                }
+                // Flat drawing edge (the diameter).
+                ui.painter().line_segment(
+                    [at(std::f32::consts::PI, r), at(0.0, r)],
+                    Stroke::new(1.5, ACCENT),
+                );
+            } else if app.ruler_on {
                 let (d, n) = app.ruler_dirs();
                 let hl = app.ruler_len / 2.0;
                 let ht = app.ruler_thick / 2.0;
