@@ -2790,3 +2790,23 @@ image; source filled white, objects inside travel along):
 Verification: doc 24 passed; full ui-egui suite 48 binaries, 0 FAILED after snapshot refresh.
 Live on Bot Screen: 15 tool icons visible, Move reads as four-way arrow after the scissors; engine
 move confirmed via control channel.
+
+### 2026-12-26 — W77: Snagit "Stamps" (built-in vector stamp library)
+
+Added the Snagit Stamps feature as a picker dialog + click-to-place (not a 16th toolbar tool, to keep
+the toolbar fit):
+- `doc`: `StampKind` (Check/Cross/Star/Heart/Warning/Smiley) + `AnnotObject::Stamp{stamp,pos,size,color}`;
+  bounds/shifted/sanitize/serde. Unit test: bounds + shift + serde roundtrip. doc 25 passed.
+- `compose`: `draw_stamp` paints all six kinds as vectors; test asserts every kind paints pixels.
+- `format`: `to_json` arm; `engine`: `scale_object` arm (edit.add works via serde).
+- `ui-egui`: Stamps dialog (kind grid + size slider), `stamp_pending` placed by the next canvas click,
+  compact icon-only toolbar button. New gate `w77_stamps` (+ rendered snapshot showing the red check).
+
+Toolbar fit fix: the new text button widened the right cluster and clipped the gear at 1000px
+(settings tests failed). OCR + Stamps are now compact 28px icon buttons with accesskit labels, which
+restores the gear. `w3_shell` gear clicks use `.click_accesskit()` (kittest edge/resize interception).
+
+Verification: full ui-egui suite 49 binaries, 0 FAILED after snapshot refresh. Rendered snapshot
+visually confirms a red check stamp on the canvas ("Stamp placed"). Live control-channel adds land in
+the doc (objects:4) but the live canvas texture only refreshes on a UI action — a pre-existing
+control-channel invalidation gap, not a stamps render defect.

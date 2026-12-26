@@ -604,6 +604,10 @@ fn scale_object(obj: &AnnotObject, sx: f32, sy: f32) -> AnnotObject {
             *pos = Point::new(pos.x * sx, pos.y * sy);
             *radius *= s;
         }
+        AnnotObject::Stamp { pos, size, .. } => {
+            *pos = Point::new(pos.x * sx, pos.y * sy);
+            *size *= s;
+        }
         AnnotObject::Callout { rect, size, .. } => {
             scale_rect(rect, sx, sy);
             *size *= s;

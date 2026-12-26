@@ -333,6 +333,20 @@ fn object_json(obj: &AnnotObject) -> Value {
             "color": color,
             "width": width,
         }),
+        AnnotObject::Stamp {
+            id,
+            stamp,
+            pos,
+            size,
+            color,
+        } => json!({
+            "kind": "Stamp",
+            "id": id,
+            "stamp": stamp,
+            "pos": pos,
+            "size": size,
+            "color": color,
+        }),
     }
 }
 

@@ -140,6 +140,17 @@ pub enum BlurMode {
     Blackout,
 }
 
+/// Built-in vector stamps (Snagit "Stamps" library subset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StampKind {
+    Check,
+    Cross,
+    Star,
+    Heart,
+    Warning,
+    Smiley,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum AnnotObject {
@@ -225,6 +236,13 @@ pub enum AnnotObject {
         color: Rgba,
         width: f32,
     },
+    Stamp {
+        id: ObjId,
+        stamp: StampKind,
+        pos: Point,
+        size: f32,
+        color: Rgba,
+    },
 }
 
 impl AnnotObject {
@@ -239,7 +257,8 @@ impl AnnotObject {
             | Self::Spotlight { id, .. }
             | Self::Callout { id, .. }
             | Self::Magnify { id, .. }
-            | Self::BrushStroke { id, .. } => *id,
+            | Self::BrushStroke { id, .. }
+            | Self::Stamp { id, .. } => *id,
         }
     }
 
@@ -254,7 +273,8 @@ impl AnnotObject {
             | Self::Spotlight { id, .. }
             | Self::Callout { id, .. }
             | Self::Magnify { id, .. }
-            | Self::BrushStroke { id, .. } => *id = new_id,
+            | Self::BrushStroke { id, .. }
+            | Self::Stamp { id, .. } => *id = new_id,
         }
     }
 
@@ -270,7 +290,8 @@ impl AnnotObject {
             Self::Blur { .. }
             | Self::Highlighter { .. }
             | Self::Spotlight { .. }
-            | Self::Magnify { .. } => {}
+            | Self::Magnify { .. }
+            | Self::Stamp { .. } => {}
         }
     }
 
@@ -311,6 +332,10 @@ impl AnnotObject {
                 Rect::new(pos.x - r, pos.y - r, r * 2.0, r * 2.0)
             }
             Self::Callout { rect, .. } => *rect,
+            Self::Stamp { pos, size, .. } => {
+                let h = size.max(4.0) / 2.0;
+                Rect::new(pos.x - h, pos.y - h, h * 2.0, h * 2.0)
+            }
             Self::BrushStroke { points, width, .. } => {
                 let pad = width.max(1.0);
                 let mut it = points.iter().filter(|p| p.x.is_finite() && p.y.is_finite());
@@ -354,7 +379,7 @@ impl AnnotObject {
                 rect.x += dx;
                 rect.y += dy;
             }
-            Self::Text { pos, .. } | Self::Step { pos, .. } => {
+            Self::Text { pos, .. } | Self::Step { pos, .. } | Self::Stamp { pos, .. } => {
                 pos.x += dx;
                 pos.y += dy;
             }
@@ -1191,6 +1216,25 @@ mod tests {
             Some(b) => assert_eq!((b.x, b.y), (1.0, 1.0)),
             None => panic!("object lost"),
         }
+    }
+
+    #[test]
+    fn stamp_bounds_shift_and_serde_roundtrip() {
+        let obj = AnnotObject::Stamp {
+            id: 0,
+            stamp: StampKind::Star,
+            pos: Point::new(50.0, 50.0),
+            size: 40.0,
+            color: Rgba::new(255, 0, 0, 255),
+        };
+        let b = obj.bounds();
+        assert_eq!((b.x, b.y, b.w, b.h), (30.0, 30.0, 40.0, 40.0));
+        let moved = obj.shifted(10.0, -5.0);
+        assert_eq!(moved.bounds().x, 40.0);
+        let json = serde_json::to_value(&obj).unwrap();
+        assert_eq!(json["kind"], "Stamp");
+        let back: AnnotObject = serde_json::from_value(json).unwrap();
+        assert_eq!(back, obj);
     }
 
     #[test]

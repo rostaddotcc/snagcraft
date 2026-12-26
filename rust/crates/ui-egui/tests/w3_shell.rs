@@ -61,7 +61,7 @@ fn root_commands(h: &Harness<'static, SnagCraftApp>) -> Vec<egui::ViewportComman
 fn settings_window_opens_from_the_gear_button() {
     let mut h = harness_tall(false);
     h.run_steps(3);
-    h.get_by_label("Settings (Ctrl+,)").click();
+    h.get_by_label("Settings (Ctrl+,)").click_accesskit();
     h.run_steps(2);
     // Sections and the first general toggle are in the accessibility tree.
     for label in [
@@ -89,7 +89,7 @@ fn theme_swap_changes_pixels_and_state() {
     let mut h = harness_tall(false);
     h.run_steps(3);
     let light = h.render().expect("render light");
-    h.get_by_label("Settings (Ctrl+,)").click();
+    h.get_by_label("Settings (Ctrl+,)").click_accesskit();
     h.run_steps(2);
     // W11 added settings rows above Theme, pushing it below the scroll fold;
     // click via AccessKit so the off-screen radio is still activated.

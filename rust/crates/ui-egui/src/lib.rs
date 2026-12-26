@@ -31,7 +31,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Modifiers, Pos2, Rect, Response,
     Sense, Shape, Stroke, StrokeKind, ViewportCommand, ViewportId, pos2, vec2,
 };
-use snagcraft_doc::{AnnotObject, BlurMode, ShapeKind};
+use snagcraft_doc::{AnnotObject, BlurMode, ShapeKind, StampKind};
 use snagcraft_engine::Session;
 use snagcraft_geom::{Point, Rect as GRect};
 #[cfg(feature = "native")]
@@ -1120,6 +1120,12 @@ pub struct SnagCraftApp {
     pub recent: Vec<RecentItem>,
     /// Strip visible — the toolbar chip (and the strip's Hide) toggle it.
     pub film_open: bool,
+    /// Stamps picker dialog open.
+    pub stamp_dialog: bool,
+    /// A stamp chosen in the picker, awaiting a canvas click to place it.
+    pub stamp_pending: Option<StampKind>,
+    /// Overall stamp size in image pixels.
+    pub stamp_size: f32,
     /// W51: the built-in recording player (play a Recents video in the app).
     #[cfg(feature = "native")]
     pub player: Option<VideoPlayer>,
@@ -1313,6 +1319,9 @@ impl SnagCraftApp {
             ocr_available: None,
             recent: Vec::new(),
             film_open: false,
+            stamp_dialog: false,
+            stamp_pending: None,
+            stamp_size: 48.0,
             #[cfg(feature = "native")]
             player: None,
             recent_active: None,
@@ -4108,6 +4117,65 @@ impl SnagCraftApp {
     }
 
     // ---- windows ------------------------------------------------------------
+
+    /// Stamps picker: choose a built-in stamp, then click the canvas to place it.
+    fn stamps_window(&mut self, ctx: &egui::Context) {
+        if !self.stamp_dialog {
+            return;
+        }
+        let mut open = true;
+        let mut picked: Option<StampKind> = None;
+        egui::Window::new("Stamps")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(260.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Pick a stamp, then click the image to place it.")
+                        .size(11.5)
+                        .weak(),
+                );
+                ui.add_space(4.0);
+                let kinds = [
+                    (StampKind::Check, "Check"),
+                    (StampKind::Cross, "Cross"),
+                    (StampKind::Star, "Star"),
+                    (StampKind::Heart, "Heart"),
+                    (StampKind::Warning, "Warning"),
+                    (StampKind::Smiley, "Smiley"),
+                ];
+                ui.horizontal_wrapped(|ui| {
+                    for (kind, label) in kinds {
+                        if ui
+                            .add_sized([72.0, 30.0], egui::Button::new(label))
+                            .clicked()
+                        {
+                            picked = Some(kind);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Size");
+                    ui.add(egui::Slider::new(&mut self.stamp_size, 16.0..=128.0).suffix(" px"));
+                });
+                if self.stamp_pending.is_some() {
+                    ui.label(
+                        egui::RichText::new("Click the image to place the stamp.")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(0, 122, 255)),
+                    );
+                }
+            });
+        if let Some(kind) = picked {
+            self.stamp_pending = Some(kind);
+            self.stamp_dialog = false;
+            self.status = "Stamp selected — click the image to place it.".into();
+        }
+        if !open {
+            self.stamp_dialog = false;
+        }
+    }
 
     /// OCR window: language picker, an Extract button and the text. While
     /// `ocr.run` runs on its worker thread the body is a progress row instead of
@@ -6925,6 +6993,22 @@ fn settings_button(ui: &mut egui::Ui) -> Response {
     resp.on_hover_text("Settings (Ctrl+,)")
 }
 
+/// Compact icon-only toolbar button with an accesskit label + tooltip.
+fn toolbar_glyph_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    tooltip: &str,
+    paint: impl FnOnce(&mut egui::Ui, egui::Rect),
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    let fill = if resp.hovered() { pal_hover(ui) } else { pal_surface(ui) };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, pal_border(ui)), StrokeKind::Outside);
+    paint(ui, rect);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_text(tooltip)
+}
+
 fn tool_button(ui: &mut egui::Ui, tool: Tool, active: bool) -> Response {
     // W76: 30px so all 15 tools fit at 1100px even with a wide Recent label;
     // the icon grid scales with the box.
@@ -8905,10 +8989,35 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 let capturing = app.capture_rx.is_some();
                 #[cfg(feature = "native")]
                 ui.add_enabled_ui(!capturing, |ui| {
-                    if ui.button(egui::RichText::new("OCR").size(13.0)).on_hover_text("Grab text (OCR) from the current image").clicked() {
+                    if toolbar_glyph_button(ui, "OCR", "Grab text (OCR) from the current image", |ui, rect| {
+                        // A tiny text-line glyph.
+                        let ink = pal_fg(ui);
+                        let st = Stroke::new(1.6, ink);
+                        let c = rect.center();
+                        for (i, dy) in [-0.45, 0.0, 0.45].iter().enumerate() {
+                            let half = if i == 2 { 0.35 } else { 0.55 };
+                            ui.painter().line_segment(
+                                [pos2(c.x - rect.width() * half, c.y + rect.height() * dy),
+                                 pos2(c.x + rect.width() * half, c.y + rect.height() * dy)],
+                                st,
+                            );
+                        }
+                    }).clicked()
+                    {
                         app.run_ocr();
                     }
                 });
+                if toolbar_glyph_button(ui, "Stamps", "Place a built-in stamp (check, cross, star, heart, warning, smiley)", |ui, rect| {
+                    // A star glyph.
+                    let ink = pal_fg(ui);
+                    let r = rect.shrink(6.0);
+                    let pts = snagcraft_doc::star_outline(GRect::new(r.left(), r.top(), r.width(), r.height()));
+                    let pts: Vec<egui::Pos2> = pts.iter().map(|q| pos2(q.x, q.y)).collect();
+                    ui.painter().add(Shape::convex_polygon(pts, ink, Stroke::NONE));
+                }).clicked()
+                {
+                    app.stamp_dialog = !app.stamp_dialog;
+                }
                 let recent_chip = egui::Button::new(
                     egui::RichText::new(format!("Recent ({})", app.recent_count())).size(12.5),
                 ).selected(app.film_open);
@@ -9169,6 +9278,22 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 .map(&to_image)
                 .or(hover_img);
             let pointer_img = resp.interact_pointer_pos().map(&to_image).or(hover_img);
+            // Stamps: a picked stamp is placed by the next canvas click.
+            if let Some(kind) = app.stamp_pending {
+                if resp.clicked()
+                    && let Some(p) = hover_img
+                {
+                    app.dispatch(
+                        "edit.add",
+                        serde_json::json!({"object": {"kind": "Stamp", "id": 0, "stamp": kind, "pos": p, "size": app.stamp_size, "color": app.color_json()}}),
+                    );
+                    app.stamp_pending = None;
+                    app.redraw = true;
+                    app.tex = None;
+                    app.doc_dirty = true;
+                    app.status = "Stamp placed.".into();
+                }
+            }
 
             match app.tool {
                 Tool::Select => {
@@ -9995,6 +10120,7 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
     app.close_modal(&ctx);
     app.ocr_window(&ctx);
     app.timelapse_dialog(&ctx);
+    app.stamps_window(&ctx);
     app.new_canvas_dialog(&ctx);
     // W51: the in-app recording player.
     #[cfg(feature = "native")]
