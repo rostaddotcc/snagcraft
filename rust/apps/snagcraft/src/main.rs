@@ -109,7 +109,7 @@ fn main() -> eframe::Result<()> {
             options,
             Box::new(|cc| {
                 snagcraft_ui_egui::apply_theme(&cc.egui_ctx, app.settings.theme);
-                Ok(Box::new(WidgetShell { app, frames: 0 }))
+                Ok(Box::new(WidgetShell { app, frames: 0, last_hide: false }))
             }),
         );
     }
@@ -267,7 +267,10 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 760.0])
-        .with_title("SnagCraft");
+        .with_title("SnagCraft")
+        // W81: lets the editor clear to true transparency while a capture hides
+        // it (Wayland cannot unmap the window); normal frames paint opaque.
+        .with_transparent(true);
     if pick_mode {
         // Start borderless fullscreen so the frozen desktop covers the screen
         // from the first frame (no windowed flash before the overlay grows).
@@ -296,6 +299,7 @@ fn main() -> eframe::Result<()> {
                 app,
                 widget_helper: None,
                 last_rec_state: None,
+                last_hide_state: None,
             }))
         }),
     );
@@ -350,6 +354,8 @@ struct Shell {
     widget_helper: Option<std::process::Child>,
     /// W55: last recording state written to widget.state (for the helper).
     last_rec_state: Option<bool>,
+    /// W81: last capture-hide state written to widget.hide.
+    last_hide_state: Option<bool>,
 }
 
 /// W55: keep `widget.state` in step with the local recording state, so the
@@ -360,6 +366,12 @@ fn sync_widget_state(shell: &mut Shell) {
         let _ = std::fs::write(widget_state_path(), if rec { "1" } else { "0" });
         shell.last_rec_state = Some(rec);
     }
+    // W81: the XWayland widget helper must also vanish during a capture.
+    let hide = shell.app.hidden;
+    if shell.last_hide_state != Some(hide) {
+        let _ = std::fs::write(widget_hide_path(), if hide { "1" } else { "0" });
+        shell.last_hide_state = Some(hide);
+    }
 }
 
 /// W53: the widget helper process — only the compact widget. Every button
@@ -367,6 +379,8 @@ fn sync_widget_state(shell: &mut Shell) {
 struct WidgetShell {
     app: SnagCraftApp,
     frames: u64,
+    /// W81: last widget.hide value applied to the helper window.
+    last_hide: bool,
 }
 
 impl eframe::App for WidgetShell {
@@ -384,6 +398,15 @@ impl eframe::App for WidgetShell {
         self.app.remote_recording = std::fs::read_to_string(widget_state_path())
             .map(|s| s.trim() == "1")
             .unwrap_or(false);
+        // W81: mirror the capture hide so the helper is not in the shot either.
+        let hide = std::fs::read_to_string(widget_hide_path())
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        if hide != self.last_hide {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(!hide));
+            self.last_hide = hide;
+        }
         snagcraft_ui_egui::widget_ui(ui, &mut self.app, egui::ViewportClass::Immediate);
         self.frames += 1;
         // W57: the creation-time always-on-top hint is sent before the window is
@@ -396,7 +419,7 @@ impl eframe::App for WidgetShell {
                 ));
         }
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(400));
+            .request_repaint_after(std::time::Duration::from_millis(120));
         if !snagcraft_platform::instance_alive() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -407,6 +430,11 @@ impl eframe::App for WidgetShell {
 /// (`widget.state` beside settings.json): "1" while a recording is running.
 fn widget_state_path() -> PathBuf {
     snagcraft_io::settings::path().with_file_name("widget.state")
+}
+
+/// W81: "1" while a capture hides the app; the widget helper mirrors it.
+fn widget_hide_path() -> PathBuf {
+    snagcraft_io::settings::path().with_file_name("widget.hide")
 }
 
 impl Shell {
@@ -465,7 +493,7 @@ impl eframe::App for Shell {
     /// the rounded pill on transparent X11 windows, so clear to true
     /// transparency while the widget is up.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        if self.app.widget_shown && !self.app.widget_external {
+        if self.app.hidden || (self.app.widget_shown && !self.app.widget_external) {
             [0.0, 0.0, 0.0, 0.0]
         } else {
             eframe::App::clear_color(&self.app, visuals)

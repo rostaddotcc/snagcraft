@@ -206,11 +206,20 @@ fn x11_grab_full() -> Result<Surface, CaptureError> {
             "x11 screen is {w}x{h}, outside the supported range"
         )));
     }
+    // W81: park our own windows off-screen synchronously, before the grab, so
+    // the editor/widget can never end up in their own shot (egui viewport
+    // commands are applied a frame later and raced the grab).
+    let parked = park_own_windows(&conn, screen.root);
+    // Give the WM time to act on the iconify request before reading pixels.
+    if !parked.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     let reply = conn
         .get_image(ImageFormat::Z_PIXMAP.into(), screen.root, 0, 0, w, h, !0)
         .map_err(|err| CaptureError::Io(format!("x11 get_image: {err}")))?
         .reply()
         .map_err(|err| CaptureError::Io(format!("x11 get_image reply: {err}")))?;
+    restore_parked_windows(&conn, &parked);
     let bpp = reply.data.len() / (w as usize * h as usize);
     if !(3..=4).contains(&bpp) {
         return Err(CaptureError::Io(format!(
@@ -223,6 +232,92 @@ fn x11_grab_full() -> Result<Surface, CaptureError> {
     }
     Surface::from_raw(w as u32, h as u32, rgba)
         .ok_or_else(|| CaptureError::Io("x11 grab buffer mismatch".into()))
+}
+
+/// W81: send WM_CHANGE_STATE (IconicState=3 / NormalState=1) to a client.
+#[cfg(target_os = "linux")]
+fn wm_change_state<C: x11rb::connection::Connection>(
+    conn: &C,
+    win: x11rb::protocol::xproto::Window,
+    state: u32,
+) {
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
+    let Some(atom) = conn.intern_atom(false, b"WM_CHANGE_STATE").ok().and_then(|c| c.reply().ok()).map(|r| r.atom) else {
+        return;
+    };
+    let event = ClientMessageEvent {
+        response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
+        format: 32,
+        sequence: 0,
+        window: win,
+        type_: atom,
+        data: [state, 0, 0, 0, 0].into(),
+    };
+    // The WM listens for redirect on the ROOT, not on the client window.
+    let root = conn.setup().roots[0].root;
+    let _ = conn.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT, event);
+}
+
+/// W81: move every top-level window titled "SnagCraft…" far off-screen and
+/// return (window, original x, original y) so the grab can restore them.
+#[cfg(target_os = "linux")]
+fn park_own_windows<C: x11rb::connection::Connection>(
+    conn: &C,
+    root: x11rb::protocol::xproto::Window,
+) -> Vec<(x11rb::protocol::xproto::Window, i16, i16)> {
+    use x11rb::connection::RequestConnection;
+    use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt};
+    let mut parked = Vec::new();
+    // WM reparents clients into decoration frames, so query_tree(root) lists
+    // frames, not our windows. _NET_CLIENT_LIST lists the clients directly.
+    let client_list = conn.intern_atom(false, b"_NET_CLIENT_LIST").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let clients: Vec<x11rb::protocol::xproto::Window> = match client_list
+        .and_then(|a| conn.get_property(false, root, a, AtomEnum::WINDOW, 0, 1024).ok().and_then(|c| c.reply().ok()))
+    {
+        Some(reply) => reply.value32().map(|v| v.collect()).unwrap_or_default(),
+        None => return parked,
+    };
+    // winit sets _NET_WM_NAME (UTF8), not the legacy WM_NAME (STRING).
+    let net_wm_name = conn.intern_atom(false, b"_NET_WM_NAME").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let utf8 = conn.intern_atom(false, b"UTF8_STRING").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
+    for win in clients {
+        let mut title = String::new();
+        if let (Some(prop), Some(ty)) = (net_wm_name, utf8) {
+            if let Some(n) = conn.get_property(false, win, prop, ty, 0, 256).ok().and_then(|c| c.reply().ok()) {
+                title = String::from_utf8_lossy(&n.value).into_owned();
+            }
+        }
+        if title.is_empty() {
+            if let Some(n) = conn.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256).ok().and_then(|c| c.reply().ok()) {
+                title = String::from_utf8_lossy(&n.value).into_owned();
+            }
+        }
+        if !title.contains("SnagCraft") {
+            continue;
+        }
+        // Ask the WM to iconify (minimize) the client — the only hide a WM
+        // reliably honors for a managed window (foreign unmap gets re-mapped).
+        parked.push((win, 0, 0));
+        wm_change_state(conn, win, 3 /* IconicState */);
+    }
+    let _ = conn.flush();
+    let _ = conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+    parked
+}
+
+#[cfg(target_os = "linux")]
+fn restore_parked_windows<C: x11rb::connection::Connection>(
+    conn: &C,
+    parked: &[(x11rb::protocol::xproto::Window, i16, i16)],
+) {
+    use x11rb::connection::RequestConnection;
+    use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
+    for (win, _x, _y) in parked {
+        let _ = conn.map_window(*win);
+        wm_change_state(conn, *win, 1 /* NormalState */);
+    }
+    let _ = conn.flush();
+    let _ = conn.get_input_focus().ok().and_then(|c| c.reply().ok());
 }
 
 /// Whether a failed non-interactive attempt deserves the interactive retry.

@@ -2857,3 +2857,23 @@ Added the Snipping Tool's signature ruler as a canvas overlay, not a toolbar too
 Verification: full ui-egui suite 52 binaries, 0 FAILED after snapshot refresh; gate asserts collinear
 snapped points. Live on Bot Screen: the Ruler checkbox appears in the Select rail; the overlay render
 is proven by the kittest snapshot (live synthetic clicks on the rail are coordinate-fiddly).
+
+### 2026-12-26 — W81: the editor must not appear in its own capture (user request)
+
+User: "när man tar en capture ska editorn minimeras så den inte hamnar i bild." Root causes found live:
+- Wayland: winit `Visible(false)` is a no-op, so the editor stayed in the shot.
+- X11: egui viewport commands apply a frame later and raced the grab; foreign unmap/position requests
+  on managed clients are re-mapped/discarded by the WM.
+
+Fix (three layers):
+- `ui-egui`: while `hidden`, `app_ui` paints nothing (logic only) and the shell clears to true
+  transparency (main viewport now transparent-capable) — the Wayland path. `widget.hide` file mirrors
+  the hide to the XWayland widget helper (120 ms poll). `CAPTURE_HIDE_SETTLE` 260→500 ms.
+- `capture`: `x11_grab_full` now iconifies our own clients synchronously right before the grab via
+  `WM_CHANGE_STATE`(IconicState) sent to the ROOT (the WM listens there), waits 250 ms for the WM, then
+  grabs and restores with NormalState + map. Clients are found via `_NET_CLIENT_LIST` + `_NET_WM_NAME`
+  (WM reparents clients, so query_tree(root) only lists frames).
+- New gate `w81_capture_invisible`: hidden frame is fully transparent; UI returns after the grab.
+
+Live-verified on Bot Screen: the auto-saved capture now contains ONLY the desktop — no editor, no
+widget flap (vision-confirmed); both windows return afterwards. capture 59 passed / 7 ignored.

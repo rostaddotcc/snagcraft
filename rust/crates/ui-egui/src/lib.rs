@@ -749,7 +749,7 @@ impl RegionPick {
 /// the grab — the live app's `HIDE_SETTLE_MS` (commands.rs:41), so the window
 /// and its shadow/animation are genuinely gone from the shot.
 #[cfg(feature = "native")]
-const CAPTURE_HIDE_SETTLE: Duration = Duration::from_millis(260);
+const CAPTURE_HIDE_SETTLE: Duration = Duration::from_millis(500);
 
 /// Messages from the off-thread capture worker. `HideForGrab` lands once the
 /// countdown delay has elapsed: the UI hides its own windows (live
@@ -1063,6 +1063,9 @@ pub struct SnagCraftApp {
     /// slow repaint tick so external (control-driven) mutations are picked up
     /// even without local input events.
     pub control_active: bool,
+    /// W81: window positions saved before parking them off-screen for a grab.
+    pub pre_capture_pos: Option<egui::Pos2>,
+    pub pre_capture_widget_pos: Option<egui::Pos2>,
     /// Floating widget: folded tab vs expanded pill.
     pub widget_expanded: bool,
     /// Tray icon actually registered (hide-to-tray is only safe then).
@@ -1294,6 +1297,8 @@ impl SnagCraftApp {
             last_scale: 1.0,
             last_revision: 0,
             control_active: false,
+            pre_capture_pos: None,
+            pre_capture_widget_pos: None,
             settings_open: false,
             new_canvas_open: false,
             new_canvas_w: 1280.0,
@@ -1846,12 +1851,27 @@ impl SnagCraftApp {
         if self.widget_shown {
             ctx.send_viewport_cmd_to(widget_viewport_id(), ViewportCommand::Visible(false));
         }
+        // W81: on X11 `Visible(false)` alone left the window in the grab on some
+        // WMs; minimizing guarantees it is off-screen. On Wayland minimize cannot
+        // be undone, so there the transparent unpainted surface does the job.
+        if !wayland_session() {
+            // W81: park the windows far off-screen for the grab — minimize /
+            // Visible alone still left them in some X11 root grabs. Remember
+            // where they were so the restore puts them back exactly.
+            self.pre_capture_pos = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(-20000.0, -20000.0)));
+        }
         ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         ctx.request_repaint_after(Duration::from_millis(120));
     }
 
     #[cfg(feature = "native")]
     fn restore_app_windows(&mut self, ctx: &egui::Context) {
+        if !wayland_session() {
+            if let Some(pos) = self.pre_capture_pos.take() {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+            }
+        }
         self.show_main(ctx);
         if self.widget_shown && self.settings.show_widget {
             ctx.send_viewport_cmd_to(widget_viewport_id(), ViewportCommand::Visible(true));
@@ -6541,6 +6561,17 @@ pub fn widget_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp, class: egui::Viewpor
             }
             app.widget_applied = Some(size);
         }
+        // W81: self-heal the park if the WM moved us (e.g. after a capture
+        // iconify/restore) — re-assert top-right whenever we drift from it.
+        if size == size_of_target(app) {
+            if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+                let want = pos2((monitor.x - w - 16.0).max(0.0), 16.0);
+                let cur = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
+                if cur.is_none_or(|c| (c.x - want.x).abs() > 2.0 || (c.y - want.y).abs() > 2.0) {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(want));
+                }
+            }
+        }
     }
 }
 
@@ -8940,6 +8971,13 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
         ctx.memory_mut(|m| m.request_focus(id));
     }
     app.main_ctx = Some(ctx.clone());
+    // W81: while a capture hides the app, paint NOTHING. On Wayland winit's
+    // Visible(false) is a no-op, so the only way to keep the editor out of its
+    // own shot is a fully transparent, unpainted surface for the grab window.
+    if app.hidden {
+        app.logic(&ctx);
+        return;
+    }
     app.apply_settings();
     app.poll_platform(&ctx);
     #[cfg(not(feature = "native"))]
