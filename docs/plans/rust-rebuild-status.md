@@ -2843,3 +2843,17 @@ uncommitted (commit 7b33b2b); without it the control-channel repaint tick never 
 
 Verification: algo 22 passed; full ui-egui suite + engine/doc/compose/format re-run after snapshot
 refresh (see w79 logs). Live: a Simplify blur added via the control channel renders on the canvas.
+
+### 2026-12-26 — W80: Snipping-Tool ruler (movable/rotatable straight-edge with snap)
+
+Added the Snipping Tool's signature ruler as a canvas overlay, not a toolbar tool:
+- `ui-egui`: `ruler_on/ruler_center/ruler_angle/ruler_len/ruler_thick`; a "Ruler" checkbox in the
+  Select and Brush rails (+ angle readout). Drag the band to move it, scroll over it to rotate;
+  while on, Brush strokes snap to the ruler's lower drawing edge (projection clamped to its length).
+  Overlay draws a translucent band with tick marks and an accent drawing edge. `Drag::MoveRuler`.
+- New gate `w80_ruler`: a wobbly drag below the band collapses to a perfectly straight stroke
+  (all points on the edge y=350) + rendered snapshot showing band + snapped line.
+
+Verification: full ui-egui suite 52 binaries, 0 FAILED after snapshot refresh; gate asserts collinear
+snapped points. Live on Bot Screen: the Ruler checkbox appears in the Select rail; the overlay render
+is proven by the kittest snapshot (live synthetic clicks on the rail are coordinate-fiddly).

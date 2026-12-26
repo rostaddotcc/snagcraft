@@ -663,6 +663,11 @@ enum Drag {
     MoveRegion {
         start: Point,
     },
+    /// Dragging the ruler band itself.
+    MoveRuler {
+        start: Point,
+        orig: Point,
+    },
 }
 
 struct TextEdit {
@@ -1134,6 +1139,13 @@ pub struct SnagCraftApp {
     pub stamp_pending: Option<StampKind>,
     /// Overall stamp size in image pixels.
     pub stamp_size: f32,
+    /// Snipping-Tool ruler overlay: a movable/rotatable straight-edge that
+    /// Brush strokes snap to while enabled.
+    pub ruler_on: bool,
+    pub ruler_center: Point,
+    pub ruler_angle: f32,
+    pub ruler_len: f32,
+    pub ruler_thick: f32,
     /// W51: the built-in recording player (play a Recents video in the app).
     #[cfg(feature = "native")]
     pub player: Option<VideoPlayer>,
@@ -1332,6 +1344,11 @@ impl SnagCraftApp {
             stamp_dialog: false,
             stamp_pending: None,
             stamp_size: 48.0,
+            ruler_on: false,
+            ruler_center: Point::new(500.0, 320.0),
+            ruler_angle: 0.0,
+            ruler_len: 600.0,
+            ruler_thick: 60.0,
             #[cfg(feature = "native")]
             player: None,
             recent_active: None,
@@ -4127,6 +4144,32 @@ impl SnagCraftApp {
     }
 
     // ---- windows ------------------------------------------------------------
+
+    /// Ruler unit direction / normal (image space).
+    fn ruler_dirs(&self) -> (Point, Point) {
+        let (sin, cos) = self.ruler_angle.sin_cos();
+        (Point::new(cos, sin), Point::new(-sin, cos))
+    }
+
+    /// Is `p` (image space) on the ruler band?
+    fn ruler_contains(&self, p: Point) -> bool {
+        let (d, n) = self.ruler_dirs();
+        let rx = p.x - self.ruler_center.x;
+        let ry = p.y - self.ruler_center.y;
+        let along = rx * d.x + ry * d.y;
+        let perp = rx * n.x + ry * n.y;
+        along.abs() <= self.ruler_len / 2.0 && perp.abs() <= self.ruler_thick / 2.0
+    }
+
+    /// Project `p` onto the ruler's lower drawing edge (clamped to its length).
+    fn ruler_snap(&self, p: Point) -> Point {
+        let (d, n) = self.ruler_dirs();
+        let ex = self.ruler_center.x + n.x * self.ruler_thick / 2.0;
+        let ey = self.ruler_center.y + n.y * self.ruler_thick / 2.0;
+        let t = ((p.x - ex) * d.x + (p.y - ey) * d.y)
+            .clamp(-self.ruler_len / 2.0, self.ruler_len / 2.0);
+        Point::new(ex + d.x * t, ey + d.y * t)
+    }
 
     /// Stamps picker: choose a built-in stamp, then click the canvas to place it.
     fn stamps_window(&mut self, ctx: &egui::Context) {
@@ -7003,6 +7046,19 @@ fn settings_button(ui: &mut egui::Ui) -> Response {
     resp.on_hover_text("Settings (Ctrl+,)")
 }
 
+/// Ruler on/off + angle readout (Snipping-Tool straight-edge).
+fn ruler_toggle(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
+    ui.checkbox(&mut app.ruler_on, "Ruler")
+        .on_hover_text("Straight-edge: drag the band to move it, scroll over it to rotate. Brush strokes snap to its edge.");
+    if app.ruler_on {
+        ui.label(
+            egui::RichText::new(format!("{:.0}\u{b0}", app.ruler_angle.to_degrees()))
+                .size(11.0)
+                .weak(),
+        );
+    }
+}
+
 /// Compact icon-only toolbar button with an accesskit label + tooltip.
 fn toolbar_glyph_button(
     ui: &mut egui::Ui,
@@ -7404,7 +7460,10 @@ fn rail(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
             ui.separator();
         }
         match app.tool {
-            Tool::Select | Tool::Crop => {}
+            Tool::Select => {
+                ruler_toggle(ui, app);
+            }
+            Tool::Crop => {}
             Tool::Arrow => {
                 palette(ui, app);
                 size_control(
@@ -7468,6 +7527,7 @@ fn rail(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 .on_hover_text("Flood-fill tolerance");
             }
             Tool::Brush => {
+                ruler_toggle(ui, app);
                 palette(ui, app);
                 size_control(
                     ui,
@@ -9311,6 +9371,34 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                     app.status = "Stamp placed.".into();
                 }
             }
+            // Snipping-Tool ruler: drag the band to move it, scroll over it to
+            // rotate; Brush strokes snap to its lower edge while it is on.
+            if app.ruler_on {
+                let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+                if resp.hovered()
+                    && scroll != 0.0
+                    && let Some(p) = hover_img
+                    && app.ruler_contains(p)
+                {
+                    app.ruler_angle += scroll * 0.002;
+                    app.redraw = true;
+                }
+                if resp.drag_started()
+                    && let Some(p) = press_img
+                    && app.ruler_contains(p)
+                {
+                    app.drag = Some(Drag::MoveRuler { start: p, orig: app.ruler_center });
+                }
+                if let Some(Drag::MoveRuler { start, orig }) = app.drag {
+                    if let Some(p) = pointer_img {
+                        app.ruler_center = Point::new(orig.x + p.x - start.x, orig.y + p.y - start.y);
+                        app.redraw = true;
+                    }
+                    if resp.drag_stopped() {
+                        app.drag = None;
+                    }
+                }
+            }
 
             match app.tool {
                 Tool::Select => {
@@ -9621,15 +9709,21 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                     }
                 }
                 Tool::Brush => {
+                    let moving_ruler = matches!(app.drag, Some(Drag::MoveRuler { .. }));
                     if resp.drag_started()
+                        && !moving_ruler
                         && let Some(p) = press_img
                     {
-                        app.brush_pts = vec![clamp_img(p)];
+                        let p = clamp_img(p);
+                        let p = if app.ruler_on { app.ruler_snap(p) } else { p };
+                        app.brush_pts = vec![p];
                     }
                     if resp.dragged()
+                        && !moving_ruler
                         && let Some(p) = pointer_img
                     {
                         let p = clamp_img(p);
+                        let p = if app.ruler_on { app.ruler_snap(p) } else { p };
                         let spacing = (app.brush_width / 4.0).max(1.0);
                         let far_enough = app
                             .brush_pts
@@ -9880,6 +9974,44 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 ];
                 ui.painter()
                     .extend(Shape::dashed_line(&corners, Stroke::new(1.5, ACCENT), 6.0, 4.0));
+            }
+            if app.ruler_on {
+                let (d, n) = app.ruler_dirs();
+                let hl = app.ruler_len / 2.0;
+                let ht = app.ruler_thick / 2.0;
+                let corner = |along: f32, perp: f32| {
+                    to_screen(Point::new(
+                        app.ruler_center.x + d.x * along + n.x * perp,
+                        app.ruler_center.y + d.y * along + n.y * perp,
+                    ))
+                };
+                let quad = vec![
+                    corner(-hl, -ht),
+                    corner(hl, -ht),
+                    corner(hl, ht),
+                    corner(-hl, ht),
+                ];
+                ui.painter().add(Shape::convex_polygon(
+                    quad,
+                    Color32::from_white_alpha(70),
+                    Stroke::new(1.0, Color32::from_black_alpha(90)),
+                ));
+                // Tick marks along the top edge every 50 image px.
+                let mut t = -hl;
+                while t <= hl {
+                    let big = (t / 50.0).round() as i64 % 2 == 0;
+                    let len = if big { ht * 0.8 } else { ht * 0.45 };
+                    ui.painter().line_segment(
+                        [corner(t, -ht), corner(t, -ht + len)],
+                        Stroke::new(1.0, Color32::from_black_alpha(120)),
+                    );
+                    t += 25.0;
+                }
+                // The drawing edge (lower) highlighted.
+                ui.painter().line_segment(
+                    [corner(-hl, ht), corner(hl, ht)],
+                    Stroke::new(1.5, ACCENT),
+                );
             }
 
             if app.brush_pts.len() > 1 {
