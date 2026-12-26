@@ -240,6 +240,7 @@ fn main() -> eframe::Result<()> {
         },
         None => None,
     };
+    app.control_active = control.is_some();
 
     // ---- tray --------------------------------------------------------------
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
