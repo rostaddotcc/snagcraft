@@ -78,6 +78,10 @@ pub struct Session {
     /// friendly empty-state guidance on a pristine blank canvas; loading any
     /// image (`load_surface`) clears it. Annotations also hide the overlay.
     blank_canvas: bool,
+    /// Monotonic counter bumped on every document-mutating command, so external
+    /// observers (the UI canvas cache, automation) can detect changes made
+    /// outside their own dispatch path (e.g. the control channel).
+    revision: u64,
     /// Bundled OFL faces for CPU text raster (family, bold, face). Built once
     /// from the text crate's embedded FontDb — identical in UI, CLI and export.
     faces: Vec<(String, bool, ab_glyph::FontArc)>,
@@ -149,6 +153,7 @@ impl Session {
             history: History::default(),
             saved_doc: None,
             blank_canvas: false,
+            revision: 0,
             faces,
             settings: snagcraft_io::settings::load(),
             #[cfg(feature = "native")]
@@ -228,6 +233,11 @@ impl Session {
 
     /// W68: a pristine blank canvas (from `doc.new`) with no annotations — the
     /// UI shows the friendly empty-state guidance over it.
+    /// Document mutation counter (see `revision` field).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn is_blank_canvas(&self) -> bool {
         self.blank_canvas
             && self
@@ -277,6 +287,14 @@ impl Session {
         // losing edits through the close guard).
         if result.is_ok() && matches!(id, "doc.save" | "doc.save_as") {
             self.saved_doc = self.doc.clone();
+        }
+        if result.is_ok()
+            && (id.starts_with("edit.")
+                || id.starts_with("doc.")
+                || id.starts_with("capture.")
+                || matches!(id, "undo" | "redo" | "doc.open" | "doc.new"))
+        {
+            self.revision = self.revision.wrapping_add(1);
         }
         result
     }
@@ -2043,6 +2061,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn revision_bumps_on_mutating_commands_only() {
+        let mut s = Session::new();
+        s.dispatch("doc.new", json!({"w": 32, "h": 32, "bg": "white"})).unwrap();
+        let r0 = s.revision();
+        assert!(r0 > 0, "doc.new must bump");
+        s.dispatch("session.info", json!({})).unwrap();
+        assert_eq!(s.revision(), r0, "read-only must not bump");
+        s.dispatch(
+            "edit.add",
+            json!({"object": {"kind": "Stamp", "id": 0, "stamp": "Check", "pos": {"x": 8.0, "y": 8.0}, "size": 16.0, "color": [255, 0, 0, 255]}}),
+        )
+        .unwrap();
+        assert!(s.revision() > r0, "edit.add must bump");
+    }
+
+    #[test]
     fn record_audio_defaults_follow_the_persisted_settings() {
         let settings = Settings {
             mic_source: Some("alsa_input.usb-mic".to_string()),
@@ -3302,11 +3336,11 @@ mod tests {
     }
 
     #[test]
-    fn native_registry_keeps_all_53_commands() {
+    fn native_registry_keeps_all_55_commands() {
         // Desktop contract: every command the UI, CLI and MCP know is present.
         // Bump deliberately when a wave adds a command.
         let ids: Vec<&str> = registry().iter().map(|c| c.id).collect();
-        assert_eq!(ids.len(), 53, "native registry drifted: {ids:?}");
+        assert_eq!(ids.len(), 55, "native registry drifted: {ids:?}");
         for native_only in [
             "capture.full",
             "capture.monitors",
@@ -3322,6 +3356,8 @@ mod tests {
             "upload.send",
             "clipboard.copy",
             "audio.sources",
+            "edit.cutout",
+            "edit.moveregion",
         ] {
             assert!(ids.contains(&native_only), "missing {native_only}");
         }

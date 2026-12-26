@@ -2810,3 +2810,19 @@ Verification: full ui-egui suite 49 binaries, 0 FAILED after snapshot refresh. R
 visually confirms a red check stamp on the canvas ("Stamp placed"). Live control-channel adds land in
 the doc (objects:4) but the live canvas texture only refreshes on a UI action — a pre-existing
 control-channel invalidation gap, not a stamps render defect.
+
+### 2026-12-26 — W78: canvas cache catches up to external (control-channel) edits
+
+Defect found while live-testing Stamps: edits made through the automation control channel mutate the
+shared Session but never ran a UI frame, so the cached canvas texture stayed stale (the live canvas
+kept showing the pre-capture empty state). Fix:
+- `engine`: `Session::revision()` — a monotonic counter bumped on every successful document-mutating
+  command (`edit.*`, `doc.*`, `capture.*`, undo/redo); read-only commands do not bump. Unit test.
+- `ui-egui`: the canvas cache rebuilds when `session.revision() != last_revision`, so any external
+  mutation is picked up on the next frame; `control_active` adds a slow repaint tick while the control
+  channel serves. New gate `w78_external_refresh` (external dispatch -> cache catches up).
+
+Live on Bot Screen: a Star stamp added via the control channel renders on the canvas (verified
+visually after the next frame). Note: on the headless Xvnc seat the repaint tick alone did not wake a
+frame without an input event; any input (or a real desktop's event loop) runs the frame and the
+revision check then refreshes. The revision invalidation itself is verified by the gate + live render.

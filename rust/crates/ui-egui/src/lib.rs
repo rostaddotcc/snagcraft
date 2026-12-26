@@ -1050,6 +1050,13 @@ pub struct SnagCraftApp {
     /// W69: the last rendered canvas scale (fit × view_zoom), so the status bar
     /// can show the true zoom % (100% = one image pixel per screen pixel).
     pub last_scale: f32,
+    /// Session revision the cached canvas texture was built from; a change made
+    /// outside the UI (control channel) invalidates the cache.
+    pub last_revision: u64,
+    /// True when the automation control channel is serving; the UI then keeps a
+    /// slow repaint tick so external (control-driven) mutations are picked up
+    /// even without local input events.
+    pub control_active: bool,
     /// Floating widget: folded tab vs expanded pill.
     pub widget_expanded: bool,
     /// Tray icon actually registered (hide-to-tray is only safe then).
@@ -1272,6 +1279,8 @@ impl SnagCraftApp {
             about_open: false,
             view_zoom: 1.0,
             last_scale: 1.0,
+            last_revision: 0,
+            control_active: false,
             settings_open: false,
             new_canvas_open: false,
             new_canvas_w: 1280.0,
@@ -8895,6 +8904,11 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
         // Elapsed clock + frame counts keep ticking while nothing else does.
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+    if app.control_active {
+        // egui is reactive: without a repaint tick a control-channel mutation
+        // would never run a frame, so the canvas cache could not catch up.
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
     app.handle_close_request(&ctx);
 
     // W63: the startup blank canvas matches the user's screen resolution.
@@ -9179,7 +9193,8 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 |p: Point| Point::new(p.x.clamp(0.0, iw as f32), p.y.clamp(0.0, ih as f32));
 
             // CPU composite → texture, cached until the next mutation.
-            let rendered = if app.redraw || app.tex.is_none() {
+            let rev = app.sess().revision();
+            let rendered = if app.redraw || app.tex.is_none() || rev != app.last_revision {
                 app.sess().render().ok()
             } else {
                 None
@@ -9195,6 +9210,7 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                     egui::TextureOptions::LINEAR,
                 ));
                 app.redraw = false;
+                app.last_revision = rev;
             }
             if let Some(tex) = &app.tex {
                 ui.painter().image(
