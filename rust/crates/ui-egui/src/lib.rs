@@ -579,6 +579,7 @@ fn blur_mode_name(mode: BlurMode) -> &'static str {
         BlurMode::Gaussian => "gaussian",
         BlurMode::Pixelate => "pixelate",
         BlurMode::Blackout => "blackout",
+        BlurMode::Simplify => "simplify",
     }
 }
 
@@ -7437,7 +7438,7 @@ fn rail(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                     .width(104.0)
                     .selected_text(blur_mode_name(app.blur_mode))
                     .show_ui(ui, |ui| {
-                        for mode in [BlurMode::Gaussian, BlurMode::Pixelate, BlurMode::Blackout] {
+                        for mode in [BlurMode::Gaussian, BlurMode::Pixelate, BlurMode::Blackout, BlurMode::Simplify] {
                             ui.selectable_value(&mut app.blur_mode, mode, blur_mode_name(mode));
                         }
                     });

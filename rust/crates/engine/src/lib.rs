@@ -1382,6 +1382,7 @@ fn cmd_edit_blur(s: &mut Session, p: Value) -> Result<Value, CommandError> {
         "gaussian" => BlurMode::Gaussian,
         "pixelate" => BlurMode::Pixelate,
         "blackout" => BlurMode::Blackout,
+        "simplify" => BlurMode::Simplify,
         other => {
             return Err(CommandError::InvalidParams(format!(
                 "unknown blur mode '{other}'"

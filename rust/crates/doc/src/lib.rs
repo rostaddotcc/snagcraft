@@ -138,6 +138,8 @@ pub enum BlurMode {
     Gaussian,
     Pixelate,
     Blackout,
+    /// Snagit "Simplify": large flat colour blocks that abstract away detail.
+    Simplify,
 }
 
 /// Built-in vector stamps (Snagit "Stamps" library subset).

@@ -2826,3 +2826,20 @@ Live on Bot Screen: a Star stamp added via the control channel renders on the ca
 visually after the next frame). Note: on the headless Xvnc seat the repaint tick alone did not wake a
 frame without an input event; any input (or a real desktop's event loop) runs the frame and the
 revision check then refreshes. The revision invalidation itself is verified by the gate + live render.
+
+### 2026-12-26 — W79: Snagit "Simplify" as a Blur mode
+
+Added the last signature Snagit editor operation, Simplify, as a fourth Blur mode (no new toolbar
+tool, so no fit pressure): coarse flat blocks + posterised tones abstract a region away, between
+Pixelate and Blackout.
+- `doc`: `BlurMode::Simplify`; `algo`: `simplify_region` (span-derived block pixelate + 4-level
+  posterise) and an `apply_blur` arm; dispatch test asserts posterised channels inside / untouched
+  outside. `engine`: "simplify" parse arm; `ui-egui`: rail combo option + `blur_mode_name`.
+- New gate `w79_simplify` (+ rendered snapshot): the region reads as flat colour blocks while the rest
+  of the image keeps its smooth gradient — vision-confirmed.
+
+Also completed W78 in git: the shell's `app.control_active = control.is_some()` line had been left
+uncommitted (commit 7b33b2b); without it the control-channel repaint tick never activates.
+
+Verification: algo 22 passed; full ui-egui suite + engine/doc/compose/format re-run after snapshot
+refresh (see w79 logs). Live: a Simplify blur added via the control channel renders on the canvas.

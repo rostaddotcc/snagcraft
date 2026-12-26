@@ -283,8 +283,39 @@ pub fn apply_blur(img: &Surface, rect: Rect, mode: BlurMode, radius: u32) -> Sur
         BlurMode::Blackout => {
             blackout_region(&mut out, rect);
         }
+        BlurMode::Simplify => {
+            simplify_region(&mut out, rect);
+        }
     }
     out
+}
+
+/// Snagit "Simplify": coarse flat blocks + posterised tones, so a region reads
+/// as abstract shapes rather than readable detail (between Pixelate and Blackout).
+pub fn simplify_region(img: &mut Surface, rect: Rect) -> bool {
+    let (w, h) = img.dimensions();
+    let Some((x0, y0, x1, y1)) = rect.clamp_to(w, h) else {
+        return false;
+    };
+    let span = (x1 - x0).max(y1 - y0);
+    let block = (span / 4).clamp(8, BLUR_RADIUS_MAX);
+    let mut changed = pixelate_region(img, rect, block);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let dst = img.get_pixel_mut(x, y);
+            let q = [
+                (dst.0[0] / 64) * 64 + 32,
+                (dst.0[1] / 64) * 64 + 32,
+                (dst.0[2] / 64) * 64 + 32,
+                dst.0[3],
+            ];
+            if dst.0 != q {
+                dst.0 = q;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Scanline seed flood fill. Returns a filled clone of `img` (input untouched).
@@ -738,6 +769,19 @@ mod tests {
         let black = apply_blur(&original, rect, BlurMode::Blackout, 0);
         assert_eq!(black.get_pixel(20, 20).0, BLACKOUT_INK);
         assert_eq!(black.get_pixel(40, 40).0, original.get_pixel(40, 40).0);
+
+        // Simplify: posterised flat blocks inside, untouched outside.
+        let simple = apply_blur(&original, rect, BlurMode::Simplify, 0);
+        assert_ne!(simple, original);
+        assert_eq!(simple.get_pixel(40, 40).0, original.get_pixel(40, 40).0);
+        for y in 8..32 {
+            for x in 8..32 {
+                let p = simple.get_pixel(x, y).0;
+                for c in 0..3 {
+                    assert!(matches!(p[c], 32 | 96 | 160 | 224), "not posterised: {p:?}");
+                }
+            }
+        }
     }
 
     #[test]
