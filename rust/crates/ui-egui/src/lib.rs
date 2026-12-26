@@ -477,11 +477,12 @@ pub enum Tool {
     Step,
     Magnify,
     CutOut,
+    Move,
 }
 
 impl Tool {
     /// Toolbar order and bare-letter routing (`app.ts:5156-5170`).
-    pub const ALL: [Tool; 14] = [
+    pub const ALL: [Tool; 15] = [
         Tool::Select,
         Tool::Crop,
         Tool::Arrow,
@@ -496,6 +497,7 @@ impl Tool {
         Tool::Step,
         Tool::Magnify,
         Tool::CutOut,
+        Tool::Move,
     ];
 
     pub fn label(self) -> &'static str {
@@ -514,6 +516,7 @@ impl Tool {
             Self::Step => "Step (S)",
             Self::Magnify => "Magnify (M)",
             Self::CutOut => "Cut Out (U)",
+            Self::Move => "Move (W)",
         }
     }
 
@@ -533,6 +536,7 @@ impl Tool {
             Self::Step => Key::S,
             Self::Magnify => Key::M,
             Self::CutOut => Key::U,
+            Self::Move => Key::W,
         }
     }
 
@@ -555,6 +559,7 @@ impl Tool {
             Self::Step => "Click to drop the next numbered step — numbers stay in order.",
             Self::Magnify => "",
             Self::CutOut => "Drag over a strip to remove it and join the sides. Pick the cut direction in the rail.",
+            Self::Move => "Drag to select a region, then drag it to move that part of the image.",
         }
     }
 }
@@ -637,6 +642,7 @@ pub fn next_step_number(objects: &[AnnotObject]) -> u32 {
         .map_or(1, |n| n.saturating_add(1))
 }
 
+#[derive(Clone, Copy)]
 enum Drag {
     Create {
         start: Point,
@@ -650,6 +656,11 @@ enum Drag {
     Resize {
         id: u64,
         anchor: Point,
+    },
+    /// Move tool second phase: dragging the lifted region; `start` is the
+    /// press point so the offset is pointer - start.
+    MoveRegion {
+        start: Point,
     },
 }
 
@@ -995,6 +1006,8 @@ pub struct SnagCraftApp {
     pub magnify_zoom: f32,
     /// Cut Out direction: true removes a horizontal band, false a vertical one.
     pub cut_horizontal: bool,
+    /// Move tool: the lifted region awaiting a second drag to re-place it.
+    pub move_sel: Option<GRect>,
     pub bucket_tolerance: u8,
     pub spotlight_dim: f32,
     pub status: String,
@@ -1240,6 +1253,7 @@ impl SnagCraftApp {
             callout_size: 24.0,
             magnify_zoom: ZOOM_DEFAULT,
             cut_horizontal: true,
+            move_sel: None,
             bucket_tolerance: 16,
             spotlight_dim: 0.6,
             status: "Ready — Capture the screen or open an image.".into(),
@@ -6782,6 +6796,22 @@ fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
             painter.line_segment([hl, pos2(c.x + s * 0.6, c.y - s * 0.8)], stroke);
             painter.line_segment([hr, pos2(c.x - s * 0.6, c.y - s * 0.8)], stroke);
         }
+        Tool::Move => {
+            // Four-way arrow: a cross with a clear head on each arm.
+            let k = s * 1.0;
+            let h = s * 0.55;
+            for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+                let tip = pos2(c.x + dx * k, c.y + dy * k);
+                painter.line_segment([c, tip], stroke);
+                let n = vec2(-dy, dx);
+                let base = tip - vec2(dx, dy) * h;
+                painter.add(Shape::convex_polygon(
+                    vec![tip, base + n * (h * 0.7), base - n * (h * 0.7)],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+        }
     }
 }
 
@@ -6896,9 +6926,9 @@ fn settings_button(ui: &mut egui::Ui) -> Response {
 }
 
 fn tool_button(ui: &mut egui::Ui, tool: Tool, active: bool) -> Response {
-    // W63: 32px (was 30) with rounder corners — bigger, friendlier targets;
-    // the icon grid scales with the box so all 13 still fit at common widths.
-    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+    // W76: 30px so all 15 tools fit at 1100px even with a wide Recent label;
+    // the icon grid scales with the box.
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
     let accent = pal_accent(ui);
     let fill = if active {
         accent.linear_multiply(0.20)
@@ -7441,6 +7471,7 @@ fn rail(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 ui.radio_value(&mut app.cut_horizontal, true, "Horizontal");
                 ui.radio_value(&mut app.cut_horizontal, false, "Vertical");
             }
+            Tool::Move => {}
         }
     });
     if app.shadow_enabled && tool_has_shadow(app.tool) {
@@ -8857,7 +8888,7 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 ui.allocate_ui_with_layout(vec2(tools_w, 36.0), Layout::left_to_right(Align::Center), |ui| {
                     egui::ScrollArea::horizontal().id_salt("toolbar-tools").show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
+                            ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                             for tool in Tool::ALL {
                                 if matches!(tool, Tool::Arrow | Tool::Callout) {
                                     ui.add_space(2.0); ui.separator(); ui.add_space(2.0);
@@ -9398,6 +9429,55 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                         app.crop = None;
                     }
                 }
+                Tool::Move => {
+                    if resp.drag_started()
+                        && let Some(p) = press_img
+                    {
+                        if app.move_sel.is_some() {
+                            app.drag = Some(Drag::MoveRegion { start: p });
+                        } else {
+                            app.move_sel = Some(GRect::new(p.x, p.y, 0.0, 0.0));
+                            app.drag = Some(Drag::Create { start: p });
+                        }
+                    }
+                    if resp.dragged()
+                        && let Some(p) = pointer_img
+                    {
+                        if let Some(Drag::Create { start }) = app.drag {
+                            app.move_sel = Some(GRect::from_corners(start, clamp_img(p)));
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        match app.drag {
+                            Some(Drag::MoveRegion { start }) => {
+                                if let Some(end) = pointer_img {
+                                    let (dx, dy) = (end.x - start.x, end.y - start.y);
+                                    if (dx.abs() > 1.0 || dy.abs() > 1.0)
+                                        && let Some(sel) = app.move_sel
+                                    {
+                                        app.dispatch(
+                                            "edit.moveregion",
+                                            serde_json::json!({"rect": rect_json(sel), "dx": dx, "dy": dy}),
+                                        );
+                                        app.redraw = true;
+                                        app.tex = None;
+                                        app.doc_dirty = true;
+                                    }
+                                }
+                                app.move_sel = None;
+                            }
+                            Some(Drag::Create { .. }) => {
+                                if let Some(r) = app.move_sel
+                                    && (r.w < 8.0 || r.h < 8.0)
+                                {
+                                    app.move_sel = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                        app.drag = None;
+                    }
+                }
                 Tool::Brush => {
                     if resp.drag_started()
                         && let Some(p) = press_img
@@ -9632,6 +9712,32 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                     ui.painter()
                         .rect_filled(hr, CornerRadius::ZERO, Color32::WHITE);
                 }
+            }
+            if let Some(sel) = app.move_sel {
+                let off = match app.drag {
+                    Some(Drag::MoveRegion { start }) => pointer_img
+                        .map(|p| Point::new(p.x - start.x, p.y - start.y))
+                        .unwrap_or(Point::new(0.0, 0.0)),
+                    _ => Point::new(0.0, 0.0),
+                };
+                let r = Rect::from_min_size(
+                    to_screen(Point::new(sel.x + off.x, sel.y + off.y)),
+                    vec2(sel.w * scale, sel.h * scale),
+                );
+                ui.painter().rect_filled(
+                    r,
+                    CornerRadius::ZERO,
+                    Color32::from_white_alpha(40),
+                );
+                let corners = [
+                    r.left_top(),
+                    r.right_top(),
+                    r.right_bottom(),
+                    r.left_bottom(),
+                    r.left_top(),
+                ];
+                ui.painter()
+                    .extend(Shape::dashed_line(&corners, Stroke::new(1.5, ACCENT), 6.0, 4.0));
             }
 
             if app.brush_pts.len() > 1 {

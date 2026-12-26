@@ -2773,3 +2773,20 @@ Verification: doc 22 passed; full ui-egui suite 47 binaries, 0 FAILED after snap
 Live: tool selection confirmed visually (scissors highlighted + Direction rail); engine cut confirmed
 via control channel. Synthetic xdotool canvas drag did not register a Create drag on :20 (input-event
 nuance), so the drag path is proven by the kittest gate rather than live mouse.
+
+### 2026-12-17 — W76: Snagit "Move" tool (15th) + toolbar fit for 15 tools
+
+Added the Snagit Move tool (two-phase: drag out a region, then drag it to re-place that part of the
+image; source filled white, objects inside travel along):
+- `doc`: `Document::move_region(rect, dx, dy)` with edge-clipped paste; 2 unit tests (relocate + clip).
+- `engine`: `edit.moveregion` (undo-able). Live-verified on Bot Screen (can_undo true, canvas unchanged).
+- `ui-egui`: `Tool::Move` (W), four-way-arrow icon, two-phase interaction via `Drag::MoveRegion`
+  (phase 1 reuses `Drag::Create` so the first drag's release does not commit), dashed lifted-region
+  preview that follows the pointer. New gate `w76_move`. `Drag` now derives Clone+Copy.
+- Toolbar: tool buttons 32->30px and tool spacing 3->2px so all 15 tools stay visible at 1100px even
+  with a wide Recent label; Move icon heads enlarged so it reads as a four-way arrow, not a plus.
+  `parity` + `w29` updated to 15 tools.
+
+Verification: doc 24 passed; full ui-egui suite 48 binaries, 0 FAILED after snapshot refresh.
+Live on Bot Screen: 15 tool icons visible, Move reads as four-way arrow after the scissors; engine
+move confirmed via control channel.

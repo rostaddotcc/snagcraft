@@ -631,6 +631,64 @@ impl Document {
             next_id: self.next_id,
         })
     }
+
+    /// Snagit "Move": lift a rect of the base image and re-place it offset by
+    /// (dx, dy); the source area is filled white. Objects fully inside the rect
+    /// travel with it. The canvas size is unchanged.
+    pub fn move_region(&self, rect: Rect, dx: f32, dy: f32) -> Option<Document> {
+        let (bw, bh) = self.base.dimensions();
+        let (x0, y0, x1, y1) = rect.clamp_to(bw, bh)?;
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let src = image::imageops::crop_imm(&*self.base, x0, y0, w, h).to_image();
+        let mut base = (*self.base).clone();
+        // Clear the source area to white.
+        for y in y0..y1 {
+            for x in x0..x1 {
+                base.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        // Destination, clipped to the canvas; copy only the overlapping part.
+        let dx = dx.round() as i64;
+        let dy = dy.round() as i64;
+        let (dx0, dy0) = (x0 as i64 + dx, y0 as i64 + dy);
+        let (cx0, cy0) = (dx0.max(0), dy0.max(0));
+        let (cx1, cy1) = (
+            (dx0 + w as i64).min(bw as i64),
+            (dy0 + h as i64).min(bh as i64),
+        );
+        if cx0 < cx1 && cy0 < cy1 {
+            let sx = (cx0 - dx0) as u32;
+            let sy = (cy0 - dy0) as u32;
+            let cw = (cx1 - cx0) as u32;
+            let ch = (cy1 - cy0) as u32;
+            let part = image::imageops::crop_imm(&src, sx, sy, cw, ch).to_image();
+            image::imageops::replace(&mut base, &part, cx0, cy0);
+        }
+
+        let mut objects = Vec::with_capacity(self.objects.len());
+        for obj in &self.objects {
+            let b = obj.bounds();
+            let inside = b.x >= x0 as f32
+                && b.y >= y0 as f32
+                && b.x + b.w <= x1 as f32
+                && b.y + b.h <= y1 as f32;
+            objects.push(if inside {
+                obj.shifted(dx as f32, dy as f32)
+            } else {
+                obj.clone()
+            });
+        }
+
+        Some(Document {
+            size: self.size,
+            base: Arc::new(base),
+            objects,
+            next_id: self.next_id,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1114,5 +1172,35 @@ mod tests {
         let d = striped_doc();
         assert!(d.cut_out(Rect::new(0.0, 4.0, 10.0, 0.0), true).is_none());
         assert!(d.cut_out(Rect::new(0.0, 0.0, 10.0, 10.0), true).is_none());
+    }
+
+    #[test]
+    fn move_region_relocates_pixels_and_objects() {
+        let mut d = striped_doc();
+        // Lift the top-left 8x8 block and drop it 1 right / 1 down.
+        let obj = d.add(shape(Rect::new(2.0, 2.0, 2.0, 2.0)));
+        let m = d
+            .move_region(Rect::new(0.0, 0.0, 8.0, 8.0), 1.0, 1.0)
+            .expect("move");
+        assert_eq!(m.size, Size::new(10, 10), "canvas unchanged");
+        // Source cleared to white.
+        assert_eq!(m.base.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        // Destination now red.
+        assert_eq!(m.base.get_pixel(1, 1).0, [255, 0, 0, 255]);
+        match m.get(obj).map(|o| o.bounds()) {
+            Some(b) => assert_eq!((b.x, b.y), (1.0, 1.0)),
+            None => panic!("object lost"),
+        }
+    }
+
+    #[test]
+    fn move_region_clips_at_canvas_edge() {
+        let d = striped_doc();
+        // Push a block partly off-canvas; must not panic.
+        let m = d
+            .move_region(Rect::new(0.0, 0.0, 4.0, 4.0), 8.0, 8.0)
+            .expect("move");
+        assert_eq!(m.size, Size::new(10, 10));
+        assert_eq!(m.base.get_pixel(8, 8).0, [255, 0, 0, 255]);
     }
 }

@@ -1411,6 +1411,20 @@ fn cmd_edit_cutout(s: &mut Session, p: Value) -> Result<Value, CommandError> {
     Ok(json!({"width": w, "height": h}))
 }
 
+/// Snagit "Move": lift a rect of the image and re-place it offset by (dx, dy).
+fn cmd_edit_moveregion(s: &mut Session, p: Value) -> Result<Value, CommandError> {
+    let rect = p_rect(&p, "rect")?;
+    let dx = p.get("dx").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let dy = p.get("dy").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let d = s.doc.as_ref().ok_or(CommandError::NoDoc)?;
+    let moved = d.move_region(rect, dx, dy).ok_or_else(|| {
+        CommandError::InvalidParams("move region is empty".into())
+    })?;
+    s.history.record(d);
+    s.doc = Some(moved);
+    Ok(json!({"dx": dx, "dy": dy}))
+}
+
 fn cmd_edit_bucket(s: &mut Session, p: Value) -> Result<Value, CommandError> {
     let seed_obj = p
         .get("seed")
@@ -1808,6 +1822,12 @@ pub fn registry() -> Vec<CommandSpec> {
             label: "Cut out a band and join the sides (Snagit Cut Out)",
             params_doc: "{rect:{x,y,w,h}, horizontal?: bool (default true)}",
             run: cmd_edit_cutout,
+        },
+        CommandSpec {
+            id: "edit.moveregion",
+            label: "Move a region of the image (Snagit Move)",
+            params_doc: "{rect:{x,y,w,h}, dx: f32, dy: f32}",
+            run: cmd_edit_moveregion,
         },
         CommandSpec {
             id: "edit.bucket",

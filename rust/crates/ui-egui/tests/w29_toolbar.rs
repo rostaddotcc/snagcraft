@@ -1,4 +1,4 @@
-//! W29 design gates: the toolbar must show ALL 14 tools at common desktop
+//! W29 design gates: the toolbar must show ALL 15 tools at common desktop
 //! widths (the old 32px buttons + Open/Export/Resize row buttons pushed the
 //! last tools into an invisible horizontal scroll), and the custom-color
 //! slot must match the swatch footprint.
@@ -41,7 +41,7 @@ fn harness(dir: &std::path::Path, width: f32) -> Harness<'static, SnagCraftApp> 
 /// Every tool button's rect must sit inside the window — a tool pushed into
 /// the scroll overflow is a tool the user cannot see (rostad's design flag).
 #[test]
-fn all_fourteen_tools_fit_the_toolbar_at_1100px() {
+fn all_fifteen_tools_fit_the_toolbar_at_1100px() {
     let dir = scratch("fit");
     let mut h = harness(&dir, 1100.0);
     h.run_steps(2);
