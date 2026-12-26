@@ -55,7 +55,7 @@ fn objects(h: &Harness<'static, SnagCraftApp>) -> Vec<AnnotObject> {
 }
 
 #[test]
-fn bare_letters_route_all_thirteen_tools() {
+fn bare_letters_route_all_fourteen_tools() {
     let mut h = harness();
     h.run_steps(2);
     let cases = [
@@ -72,15 +72,17 @@ fn bare_letters_route_all_thirteen_tools() {
         (egui::Key::K, Tool::Callout),
         (egui::Key::S, Tool::Step),
         (egui::Key::M, Tool::Magnify),
+        (egui::Key::U, Tool::CutOut),
     ];
     for (key, tool) in cases {
         press(&mut h, key);
         assert_eq!(h.state().tool, tool, "{key:?} should route to {tool:?}");
     }
     // Tool::ALL order is the live toolbar order.
-    assert_eq!(Tool::ALL.len(), 13);
+    assert_eq!(Tool::ALL.len(), 14);
     assert_eq!(Tool::ALL[0], Tool::Select);
     assert_eq!(Tool::ALL[12], Tool::Magnify);
+    assert_eq!(Tool::ALL[13], Tool::CutOut);
 }
 
 #[test]

@@ -1397,6 +1397,20 @@ fn cmd_edit_crop(s: &mut Session, p: Value) -> Result<Value, CommandError> {
     Ok(json!({"width": w, "height": h}))
 }
 
+/// Snagit "Cut Out": remove a band and join the sides (shrinks the canvas).
+fn cmd_edit_cutout(s: &mut Session, p: Value) -> Result<Value, CommandError> {
+    let rect = p_rect(&p, "rect")?;
+    let horizontal = p.get("horizontal").and_then(Value::as_bool).unwrap_or(true);
+    let d = s.doc.as_ref().ok_or(CommandError::NoDoc)?;
+    let cut = d.cut_out(rect, horizontal).ok_or_else(|| {
+        CommandError::InvalidParams("cut-out band is empty or covers the whole image".into())
+    })?;
+    s.history.record(d);
+    let (w, h) = (cut.size.w, cut.size.h);
+    s.doc = Some(cut);
+    Ok(json!({"width": w, "height": h}))
+}
+
 fn cmd_edit_bucket(s: &mut Session, p: Value) -> Result<Value, CommandError> {
     let seed_obj = p
         .get("seed")
@@ -1788,6 +1802,12 @@ pub fn registry() -> Vec<CommandSpec> {
             label: "Crop document",
             params_doc: "{rect:{x,y,w,h}}",
             run: cmd_edit_crop,
+        },
+        CommandSpec {
+            id: "edit.cutout",
+            label: "Cut out a band and join the sides (Snagit Cut Out)",
+            params_doc: "{rect:{x,y,w,h}, horizontal?: bool (default true)}",
+            run: cmd_edit_cutout,
         },
         CommandSpec {
             id: "edit.bucket",

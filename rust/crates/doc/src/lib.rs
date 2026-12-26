@@ -562,6 +562,75 @@ impl Document {
             next_id: self.next_id,
         })
     }
+
+    /// Snagit "Cut Out": remove a full-width (horizontal) or full-height
+    /// (vertical) band and join the two sides, shrinking the canvas by the band
+    /// thickness. Objects fully inside the removed band are dropped; objects
+    /// beyond it shift toward the origin by the band size; the rest stay put.
+    pub fn cut_out(&self, rect: Rect, horizontal: bool) -> Option<Document> {
+        let (bw, bh) = self.base.dimensions();
+        let (x0, y0, x1, y1) = rect.clamp_to(bw, bh)?;
+        let (new_w, new_h, base) = if horizontal {
+            let t = y1 - y0;
+            if t == 0 || t >= bh {
+                return None;
+            }
+            let nh = bh - t;
+            let top = image::imageops::crop_imm(&*self.base, 0, 0, bw, y0).to_image();
+            let bottom = image::imageops::crop_imm(&*self.base, 0, y1, bw, bh - y1).to_image();
+            let mut img = image::RgbaImage::new(bw, nh);
+            image::imageops::replace(&mut img, &top, 0, 0);
+            image::imageops::replace(&mut img, &bottom, 0, y0 as i64);
+            (bw, nh, img)
+        } else {
+            let t = x1 - x0;
+            if t == 0 || t >= bw {
+                return None;
+            }
+            let nw = bw - t;
+            let left = image::imageops::crop_imm(&*self.base, 0, 0, x0, bh).to_image();
+            let right = image::imageops::crop_imm(&*self.base, x1, 0, bw - x1, bh).to_image();
+            let mut img = image::RgbaImage::new(nw, bh);
+            image::imageops::replace(&mut img, &left, 0, 0);
+            image::imageops::replace(&mut img, &right, x0 as i64, 0);
+            (nw, bh, img)
+        };
+
+        let mut objects = Vec::with_capacity(self.objects.len());
+        for obj in &self.objects {
+            let b = obj.bounds();
+            if !b.is_finite() {
+                continue;
+            }
+            let (lo, hi, t) = if horizontal {
+                (b.y, b.y + b.h, (y1 - y0) as f32)
+            } else {
+                (b.x, b.x + b.w, (x1 - x0) as f32)
+            };
+            let (cut_lo, cut_hi) = if horizontal {
+                (y0 as f32, y1 as f32)
+            } else {
+                (x0 as f32, x1 as f32)
+            };
+            if hi <= cut_lo {
+                objects.push(obj.clone());
+            } else if lo >= cut_hi {
+                objects.push(if horizontal {
+                    obj.shifted(0.0, -t)
+                } else {
+                    obj.shifted(-t, 0.0)
+                });
+            }
+            // Objects overlapping the removed band are dropped (Snagit parity).
+        }
+
+        Some(Document {
+            size: Size::new(new_w, new_h),
+            base: Arc::new(base),
+            objects,
+            next_id: self.next_id,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -990,5 +1059,60 @@ mod tests {
         let d = Document::white(Size::new(8, 8));
         assert_eq!(d.size, Size::new(8, 8));
         assert_eq!(d.base.get_pixel(4, 4).0, [255, 255, 255, 255]);
+    }
+
+    fn striped_doc() -> Document {
+        // 10x10: rows 0-3 red, rows 4-6 green (the band), rows 7-9 blue.
+        let mut img = image::RgbaImage::new(10, 10);
+        for y in 0..10 {
+            let c = if y < 4 {
+                [255, 0, 0, 255]
+            } else if y < 7 {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            for x in 0..10 {
+                img.put_pixel(x, y, image::Rgba(c));
+            }
+        }
+        Document::new(img)
+    }
+
+    #[test]
+    fn cut_out_horizontal_joins_and_shifts_objects() {
+        let mut d = striped_doc();
+        let above = d.add(shape(Rect::new(0.0, 0.0, 5.0, 2.0))); // y 0-2, above band
+        let inside = d.add(shape(Rect::new(0.0, 4.0, 5.0, 2.0))); // y 4-6, in band
+        let below = d.add(shape(Rect::new(0.0, 10.0, 5.0, 2.0))); // padded y8-14, below band
+        let c = d
+            .cut_out(Rect::new(0.0, 4.0, 10.0, 3.0), true)
+            .expect("cut");
+        assert_eq!(c.size, Size::new(10, 7));
+        // Row 4 now holds what was row 7 (blue): the join is seamless.
+        assert_eq!(c.base.get_pixel(0, 3).0, [255, 0, 0, 255]);
+        assert_eq!(c.base.get_pixel(0, 4).0, [0, 0, 255, 255]);
+        assert!(c.get(above).is_some(), "above stays");
+        assert!(c.get(inside).is_none(), "inside dropped");
+        match c.get(below).map(|o| o.bounds()) {
+            Some(b) => assert_eq!(b.y, 5.0, "below shifts up by band 3"),
+            None => panic!("below lost"),
+        }
+    }
+
+    #[test]
+    fn cut_out_vertical_shrinks_width() {
+        let d = striped_doc();
+        let c = d
+            .cut_out(Rect::new(2.0, 0.0, 3.0, 10.0), false)
+            .expect("cut");
+        assert_eq!(c.size, Size::new(7, 10));
+    }
+
+    #[test]
+    fn cut_out_rejects_empty_or_full_band() {
+        let d = striped_doc();
+        assert!(d.cut_out(Rect::new(0.0, 4.0, 10.0, 0.0), true).is_none());
+        assert!(d.cut_out(Rect::new(0.0, 0.0, 10.0, 10.0), true).is_none());
     }
 }

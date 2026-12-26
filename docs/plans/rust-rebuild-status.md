@@ -2758,3 +2758,18 @@ ScreenCast portal timed out after 15 s and produced no file, while the engine re
 KDE picker/PipeWire handoff, so this is an environment limitation, not evidence of an encoder defect.
 `snagcraft-recording`: 60 passed, 1 ignored. No recording engine changes were made without a reproduced
 code defect.
+
+### 2026-12-17 — W75: Snagit "Cut Out" tool (1:1 parity push)
+
+Added the Snagit-signature Cut Out tool as the 14th editor tool, in pure Rust across the stack:
+- `doc`: `Document::cut_out(rect, horizontal)` removes a full-width/height band, joins the pixels,
+  shrinks the canvas; objects inside the band drop, objects beyond shift, others stay. 3 unit tests.
+- `engine`: `edit.cutout` command (undo-able). Live-verified on Bot Screen: 1440x900 -> 1440x780.
+- `ui-egui`: `Tool::CutOut` (U), scissors icon, Direction rail (Horizontal/Vertical), dashed band
+  preview while dragging, commit on release. New gate `w75_cut_out` (select via U, rail shows,
+  drag shrinks height). `parity` + `w29` updated to 14 tools.
+
+Verification: doc 22 passed; full ui-egui suite 47 binaries, 0 FAILED after snapshot refresh.
+Live: tool selection confirmed visually (scissors highlighted + Direction rail); engine cut confirmed
+via control channel. Synthetic xdotool canvas drag did not register a Create drag on :20 (input-event
+nuance), so the drag path is proven by the kittest gate rather than live mouse.

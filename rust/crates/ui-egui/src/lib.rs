@@ -476,11 +476,12 @@ pub enum Tool {
     Callout,
     Step,
     Magnify,
+    CutOut,
 }
 
 impl Tool {
     /// Toolbar order and bare-letter routing (`app.ts:5156-5170`).
-    pub const ALL: [Tool; 13] = [
+    pub const ALL: [Tool; 14] = [
         Tool::Select,
         Tool::Crop,
         Tool::Arrow,
@@ -494,6 +495,7 @@ impl Tool {
         Tool::Callout,
         Tool::Step,
         Tool::Magnify,
+        Tool::CutOut,
     ];
 
     pub fn label(self) -> &'static str {
@@ -511,6 +513,7 @@ impl Tool {
             Self::Callout => "Callout (K)",
             Self::Step => "Step (S)",
             Self::Magnify => "Magnify (M)",
+            Self::CutOut => "Cut Out (U)",
         }
     }
 
@@ -529,6 +532,7 @@ impl Tool {
             Self::Callout => Key::K,
             Self::Step => Key::S,
             Self::Magnify => Key::M,
+            Self::CutOut => Key::U,
         }
     }
 
@@ -550,6 +554,7 @@ impl Tool {
             Self::Callout => "Drag a speech bubble (or click for the default box).",
             Self::Step => "Click to drop the next numbered step — numbers stay in order.",
             Self::Magnify => "",
+            Self::CutOut => "Drag over a strip to remove it and join the sides. Pick the cut direction in the rail.",
         }
     }
 }
@@ -988,6 +993,8 @@ pub struct SnagCraftApp {
     pub step_diameter: f32,
     pub callout_size: f32,
     pub magnify_zoom: f32,
+    /// Cut Out direction: true removes a horizontal band, false a vertical one.
+    pub cut_horizontal: bool,
     pub bucket_tolerance: u8,
     pub spotlight_dim: f32,
     pub status: String,
@@ -1232,6 +1239,7 @@ impl SnagCraftApp {
             step_diameter: STEP_DIAM_DEFAULT,
             callout_size: 24.0,
             magnify_zoom: ZOOM_DEFAULT,
+            cut_horizontal: true,
             bucket_tolerance: 16,
             spotlight_dim: 0.6,
             status: "Ready — Capture the screen or open an image.".into(),
@@ -2196,6 +2204,18 @@ impl SnagCraftApp {
                 let zoom = self.magnify_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
                 self.add_object(serde_json::json!({
                     "kind": "Magnify", "id": 0, "rect": rect_json(rect), "zoom": zoom}));
+            }
+            Tool::CutOut => {
+                if rect.w < 2.0 || rect.h < 2.0 {
+                    return;
+                }
+                self.dispatch(
+                    "edit.cutout",
+                    serde_json::json!({"rect": rect_json(rect), "horizontal": self.cut_horizontal}),
+                );
+                self.redraw = true;
+                self.tex = None;
+                self.doc_dirty = true;
             }
             _ => {}
         }
@@ -6753,6 +6773,15 @@ fn icon(painter: &egui::Painter, rect: Rect, tool: Tool, color: Color32) {
                 Stroke::new(2.4, color),
             );
         }
+        Tool::CutOut => {
+            // Scissors: two handle rings + crossing blades.
+            let hl = pos2(c.x - s * 0.5, c.y + s * 0.6);
+            let hr = pos2(c.x + s * 0.5, c.y + s * 0.6);
+            painter.circle_stroke(hl, s * 0.28, stroke);
+            painter.circle_stroke(hr, s * 0.28, stroke);
+            painter.line_segment([hl, pos2(c.x + s * 0.6, c.y - s * 0.8)], stroke);
+            painter.line_segment([hr, pos2(c.x - s * 0.6, c.y - s * 0.8)], stroke);
+        }
     }
 }
 
@@ -7406,6 +7435,11 @@ fn rail(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                         .trailing_fill(true),
                 )
                 .on_hover_text("Lens zoom (1.5-10×)");
+            }
+            Tool::CutOut => {
+                ui.label(egui::RichText::new("Direction").color(pal_muted(ui)).size(11.0));
+                ui.radio_value(&mut app.cut_horizontal, true, "Horizontal");
+                ui.radio_value(&mut app.cut_horizontal, false, "Vertical");
             }
         }
     });
@@ -9413,7 +9447,8 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                 | Tool::Spotlight
                 | Tool::Highlighter
                 | Tool::Callout
-                | Tool::Magnify => {
+                | Tool::Magnify
+                | Tool::CutOut => {
                     if resp.drag_started()
                         && let Some(p) = press_img
                     {
@@ -9553,6 +9588,22 @@ pub fn app_ui(ui: &mut egui::Ui, app: &mut SnagCraftApp) {
                             FontId::proportional(11.0),
                             Color32::WHITE,
                         );
+                    }
+                    Tool::CutOut => {
+                        ui.painter().rect_filled(
+                            preview_rect,
+                            CornerRadius::ZERO,
+                            Color32::from_black_alpha(60),
+                        );
+                        let ink = Stroke::new(1.5, ACCENT);
+                        let corners = [
+                            preview_rect.left_top(),
+                            preview_rect.right_top(),
+                            preview_rect.right_bottom(),
+                            preview_rect.left_bottom(),
+                            preview_rect.left_top(),
+                        ];
+                        ui.painter().extend(Shape::dashed_line(&corners, ink, 6.0, 4.0));
                     }
                     _ => {}
                 }
