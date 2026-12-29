@@ -508,13 +508,18 @@ pub fn set_fullscreen(app: tauri::AppHandle, full: bool) -> Result<(), String> {
     }
     Ok(())
 }
-/// Collect recording diagnostics — the portal log and the most recent per-take
-/// `.rec.log` — into one string the user can paste into a bug report.
+/// Collect diagnostics — the portal log, the most recent per-take `.rec.log` and
+/// the tail of the crash log — into one string the user can paste into a bug
+/// report. A crash ends the process with no dialog, so this is the only way the
+/// reason reaches us.
 #[tauri::command]
 pub fn recording_diagnostics(app: tauri::AppHandle) -> String {
     use tauri::Manager as _;
 
-    let mut out = String::from("=== SnagCraft recording diagnostics ===\n");
+    let mut out = format!(
+        "=== SnagCraft {} diagnostics ===\n",
+        env!("CARGO_PKG_VERSION")
+    );
 
     let home = app.path().home_dir().ok().unwrap_or_default();
     let portal = home.join(".cache").join("snagcraft-portal.log");
@@ -550,6 +555,19 @@ pub fn recording_diagnostics(app: tauri::AppHandle) -> String {
         }
         None => out.push_str("\n(no per-take .rec.log found yet)"),
     }
+
+    let crash_path = crate::crash::log_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "~/.cache/snagcraft/crash.log".to_string());
+    out.push_str(&format!("\n\n--- crash log ({crash_path}) ---\n"));
+    out.push_str(&crate::crash::tail(4000));
+
+    let event_path = crate::applog::log_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "~/.cache/snagcraft/app.log".to_string());
+    out.push_str(&format!("\n\n--- event log ({event_path}) ---\n"));
+    out.push_str(&crate::applog::tail());
+    out.push('\n');
     out
 }
 

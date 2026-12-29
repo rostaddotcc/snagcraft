@@ -383,7 +383,7 @@ export interface SettingsOptions {
   registerHotkeys(): Promise<HotkeyStatus | null>;
   /** Last status the shell knows about, painted whenever the panel opens. */
   getHotkeyStatus(): HotkeyStatus | null;
-  /** Copy recording diagnostics (portal + per-take logs) to the clipboard. */
+  /** Copy the diagnostics (portal, crash and UI event logs) to the clipboard. */
   copyDiagnostics?(): Promise<void>;
   /** Microphone devices the backend can record from (Tauri stays in the shell). */
   listAudioSources?(): Promise<AudioSource[]>;
@@ -1102,9 +1102,9 @@ export class SettingsPanel {
 
           <section class="setting" data-section="troubleshooting">
             <h3 class="setting-title">Troubleshooting</h3>
-            <p class="setting-help">Recording not starting? Copy the diagnostic logs — they show exactly where the capture pipeline stopped. Attach them to a bug report.</p>
+            <p class="setting-help">Recording not starting, or the app closed by itself? Copy the diagnostic logs — portal, crash and UI event logs, showing exactly where it stopped. Attach them to a bug report.</p>
             <div class="dir-actions">
-              <button type="button" class="btn-secondary" id="settings-copy-diag">Copy recording diagnostics</button>
+              <button type="button" class="btn-secondary" id="settings-copy-diag">Copy diagnostics</button>
               <span class="token-hint" id="settings-diag-feedback" role="status" aria-live="polite"></span>
             </div>
           </section>

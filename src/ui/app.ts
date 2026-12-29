@@ -4370,7 +4370,7 @@ export function mountApp(root: HTMLElement): void {
       if (item.kind === "video") {
         // Recordings preview in-app (play button + transport); "open in another
         // program" stays one click away in the player's bar.
-        openRecording(item);
+        void openRecording(item);
         return;
       }
       // Folder-backed image: read it back from disk (nothing is held in memory).
@@ -4427,6 +4427,9 @@ export function mountApp(root: HTMLElement): void {
 
   const PLAYER_STEPS = 1000;
   const PLAYER_FRAME_WIDTH = 1600;
+
+  /** Failed frame grabs, capped so a scrub can't flood the event log. */
+  let frameFailures = 0;
 
   const player = {
     item: null as RecentShot | null,
@@ -4518,6 +4521,10 @@ export function mountApp(root: HTMLElement): void {
       if (player.item === item && player.mode === "frames") playerPosterEl.src = url;
     } catch {
       /* ffmpeg missing or the file is gone — keep the last frame on screen */
+      if (frameFailures < 3) {
+        frameFailures += 1;
+        note(`player: frame at ${Math.round(target)}ms failed`);
+      }
     }
     player.frameInFlight = false;
     if (player.pendingFrameMs !== null && player.item === item) void pumpFrame();
@@ -4537,6 +4544,7 @@ export function mountApp(root: HTMLElement): void {
     if (!playerIsOpen() || !player.item) return;
     stopPlayerWatchdog();
     cancelFrameTimer();
+    note(`player: frames mode (readyState ${playerVideoEl.readyState}, networkState ${playerVideoEl.networkState})`);
     player.mode = "frames";
     player.playing = false;
     playerVideoEl.pause();
@@ -4556,6 +4564,9 @@ export function mountApp(root: HTMLElement): void {
 
   function playerTogglePlay(): void {
     if (!playerIsOpen() || player.mode !== "video") return;
+    // The playback URL arrives a tick after the pane opens; play() on a
+    // sourceless element would reject and wrongly drop us into frame mode.
+    if (!playerVideoEl.src) return;
     if (playerVideoEl.paused) {
       const duration = playerVideoEl.duration;
       if (Number.isFinite(duration) && duration > 0 && playerVideoEl.currentTime >= duration - 0.08) {
@@ -4615,8 +4626,34 @@ export function mountApp(root: HTMLElement): void {
     }
   }
 
+  /**
+   * A URL the webview's media backend can actually load.
+   *
+   * `convertFileSrc` yields Tauri's `asset://` scheme, which WebKitGTK's
+   * GStreamer player has no source for — playback fails, and on several builds
+   * the media player takes the whole app down instead of failing the load
+   * (upstream: tauri-apps/tauri#3725). The backend answers with a loopback
+   * `http://127.0.0.1:<port>` URL instead: every media backend understands it
+   * and it serves the Range requests the scrubber needs. Images are unaffected
+   * (`asset://` serves those fine), so only the player goes through here.
+   */
+  async function mediaPlaybackUrl(path: string): Promise<string> {
+    try {
+      return await invoke<string>("media_url", { path });
+    } catch {
+      // No loopback URL (unexpected): the asset URL is still worth a try —
+      // WebView2 on Windows plays media from it — and the frame fallback
+      // covers a webview that refuses.
+      try {
+        return convertFileSrc(path);
+      } catch {
+        return "";
+      }
+    }
+  }
+
   /** Open a recording in the in-app player (replaces the old external hand-off). */
-  function openRecording(item: RecentShot): void {
+  async function openRecording(item: RecentShot): Promise<void> {
     const path = item.path ?? "";
     if (!path) return;
 
@@ -4628,6 +4665,7 @@ export function mountApp(root: HTMLElement): void {
     playerVideoEl.load();
 
     const ext = (item.ext ?? path.split(".").pop() ?? "").toLowerCase();
+    note(`player: open ${path} (${ext || "no ext"})`);
     player.item = item;
     player.mode = "video";
     player.playing = false;
@@ -4643,29 +4681,33 @@ export function mountApp(root: HTMLElement): void {
     playerPosterEl.hidden = true;
     playerPosterEl.removeAttribute("src");
     playerVideoEl.hidden = true;
-    let url = "";
-    try {
-      url = convertFileSrc(path);
-    } catch {
-      url = "";
-    }
+    // The pane comes up right away (poster, transport) and the source lands a
+    // tick later: asking the backend for a playback URL is async.
+    setPlayerOpen(true);
+    // Poster first, so the pane looks intentional while the URL is on its way.
+    playerVideoEl.poster = item.thumb || "";
+    playerVideoEl.hidden = false;
+    syncPlayerBar();
+
+    const url = await mediaPlaybackUrl(path);
+    // Another clip (or a closed player) may have won the race meanwhile.
+    if (player.item !== item || !playerIsOpen()) return;
+    note(`player: src ${url.startsWith("http://") ? "loopback-http" : url.slice(0, 24) || "none"}`);
+
     if (ext === "gif" || !url) {
-      // Animated image (or no asset protocol): show it in an <img>, no transport.
+      // Animated image (or no playable URL): show it in an <img>, no transport.
       player.mode = "gif";
+      playerVideoEl.hidden = true;
       playerPosterEl.src = url || item.thumb;
       playerPosterEl.hidden = false;
       if (ext !== "gif") {
         playerNoteEl.hidden = false;
         playerNoteEl.textContent = "This file can't be previewed in-app — open it in another program.";
       }
-      setPlayerOpen(true);
       syncPlayerBar();
       return;
     }
 
-    playerVideoEl.poster = item.thumb || "";
-    playerVideoEl.hidden = false;
-    setPlayerOpen(true);
     playerVideoEl.src = url;
     syncPlayerBar();
     // A webview that refuses the codec sometimes fires no error at all —
@@ -4747,6 +4789,7 @@ export function mountApp(root: HTMLElement): void {
       stopPlayerWatchdog();
       if (!playerIsOpen() || player.mode !== "video") return;
       const duration = playerVideoEl.duration;
+      note(`player: metadata ${Number.isFinite(duration) ? duration.toFixed(2) : "?"}s`);
       if (Number.isFinite(duration) && duration > 0) {
         player.durationMs = Math.round(duration * 1000);
         syncPlayerBar();
@@ -4773,6 +4816,8 @@ export function mountApp(root: HTMLElement): void {
       syncPlayerBar();
     });
     playerVideoEl.addEventListener("error", () => {
+      const failure = playerVideoEl.error;
+      note(`player: <video> error ${failure?.code ?? "?"} ${failure?.message ?? ""}`.trim());
       if (playerIsOpen() && player.mode === "video") enterFrameMode();
     });
   }
@@ -6234,6 +6279,25 @@ export function mountApp(root: HTMLElement): void {
   window.addEventListener("keydown", onKeyDown);
 
   /* ------------------------------------------------------------- tauri glue */
+
+  /**
+   * One line to the app's event log (`~/.cache/snagcraft/app.log`).
+   *
+   * A crash that kills the webview leaves no panic record, so the breadcrumbs
+   * have to come from the UI: "Copy diagnostics" then shows what the app was
+   * doing in its last second instead of only the symptom.
+   */
+  function note(line: string): void {
+    void invoke("log_event", { line }).catch(() => {
+      /* plain browser, or a backend without the log */
+    });
+  }
+
+  void invoke<string>("get_version")
+    .then((version) => note(`start ${version} ${navigator.userAgent}`))
+    .catch(() => {
+      /* plain browser */
+    });
 
   // Rust asks us to run a capture (tray menu item, future global hotkey).
   void listen("tray-capture", () => {

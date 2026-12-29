@@ -1,10 +1,16 @@
+// Breadcrumbs from the UI: the trail a hard crash leaves behind.
+mod applog;
 mod capture;
 mod cli;
 mod clipboard;
 mod commands;
+// The release profile aborts on panic; the hook in here leaves a record.
+mod crash;
 mod default_tool;
 mod export;
 mod hotkeys;
+// Loopback HTTP for recording playback — WebKitGTK cannot play `asset://`.
+mod media_server;
 mod ocr;
 // Single-frame ScreenCast portal grab (window/monitor capture, Wave 10). Linux
 // only: the other platforms have no ScreenCast portal.
@@ -20,6 +26,9 @@ mod windows;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // First, before a single panic can happen: a crashed GUI launch must leave
+    // a reason behind (`panic = "abort"` + no terminal = silent disappearance).
+    crash::install();
     // --help / --version answer on the console, no GUI.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if cli::early_exit(&args) {
@@ -58,6 +67,9 @@ pub fn run() {
         // preference. All three are driven by the commands in `windows.rs`.
         .manage(windows::AppFlags::new())
         .manage(windows::HudWindowSize::default())
+        // Recording playback transport: the loopback HTTP server the player
+        // points its <video> at (started on the first request).
+        .manage(media_server::MediaState::default())
         // Global-hotkey state: the live backend, the granted combos and the
         // handles that keep the portal session alive (see `hotkeys.rs`).
         .manage(hotkeys::HotkeyState::new())
@@ -96,6 +108,12 @@ pub fn run() {
             commands::open_path,
             commands::recording_meta,
             commands::recording_frame,
+            // In-app recording playback: an URL the webview's media backend can
+            // actually load (WebKitGTK has no source for asset:// — Tauri #3725).
+            media_server::media_url,
+            // UI breadcrumbs (`~/.cache/snagcraft/app.log`): the trail a hard
+            // crash leaves when no panic hook can see it.
+            applog::log_event,
             export::save_image,
             windows::force_close,
             windows::set_dirty,
