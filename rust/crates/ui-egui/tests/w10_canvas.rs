@@ -62,7 +62,7 @@ fn ctrl_n_and_file_menu_open_the_dialog_and_a_preset_creates_its_canvas() {
     assert!(!h.state().new_canvas_open, "Esc closes the dialog");
 
     // The File menu carries the same entry.
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(3);
     h.get_by_label("New…").click();
     h.run_steps(3);
@@ -179,7 +179,7 @@ fn resize_dialog_prefills_applies_and_scales_annotations() {
         .and_then(|d| d.objects.first().map(|o| o.bounds()))
         .expect("seeded app has annotations");
 
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(3);
     h.get_by_label("Resize…").click();
     h.run_steps(2);
@@ -229,7 +229,7 @@ fn resize_dialog_esc_closes_without_changing_the_canvas() {
     let dir = scratch_dir("resize-esc");
     let mut h = harness(&dir);
     h.run_steps(2);
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(3);
     h.get_by_label("Resize…").click();
     h.run_steps(2);

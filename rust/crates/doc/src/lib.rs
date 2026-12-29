@@ -138,6 +138,19 @@ pub enum BlurMode {
     Gaussian,
     Pixelate,
     Blackout,
+    /// Snagit "Simplify": large flat colour blocks that abstract away detail.
+    Simplify,
+}
+
+/// Built-in vector stamps (Snagit "Stamps" library subset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StampKind {
+    Check,
+    Cross,
+    Star,
+    Heart,
+    Warning,
+    Smiley,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -225,6 +238,13 @@ pub enum AnnotObject {
         color: Rgba,
         width: f32,
     },
+    Stamp {
+        id: ObjId,
+        stamp: StampKind,
+        pos: Point,
+        size: f32,
+        color: Rgba,
+    },
 }
 
 impl AnnotObject {
@@ -239,7 +259,8 @@ impl AnnotObject {
             | Self::Spotlight { id, .. }
             | Self::Callout { id, .. }
             | Self::Magnify { id, .. }
-            | Self::BrushStroke { id, .. } => *id,
+            | Self::BrushStroke { id, .. }
+            | Self::Stamp { id, .. } => *id,
         }
     }
 
@@ -254,7 +275,8 @@ impl AnnotObject {
             | Self::Spotlight { id, .. }
             | Self::Callout { id, .. }
             | Self::Magnify { id, .. }
-            | Self::BrushStroke { id, .. } => *id = new_id,
+            | Self::BrushStroke { id, .. }
+            | Self::Stamp { id, .. } => *id = new_id,
         }
     }
 
@@ -270,7 +292,8 @@ impl AnnotObject {
             Self::Blur { .. }
             | Self::Highlighter { .. }
             | Self::Spotlight { .. }
-            | Self::Magnify { .. } => {}
+            | Self::Magnify { .. }
+            | Self::Stamp { .. } => {}
         }
     }
 
@@ -311,6 +334,10 @@ impl AnnotObject {
                 Rect::new(pos.x - r, pos.y - r, r * 2.0, r * 2.0)
             }
             Self::Callout { rect, .. } => *rect,
+            Self::Stamp { pos, size, .. } => {
+                let h = size.max(4.0) / 2.0;
+                Rect::new(pos.x - h, pos.y - h, h * 2.0, h * 2.0)
+            }
             Self::BrushStroke { points, width, .. } => {
                 let pad = width.max(1.0);
                 let mut it = points.iter().filter(|p| p.x.is_finite() && p.y.is_finite());
@@ -354,7 +381,7 @@ impl AnnotObject {
                 rect.x += dx;
                 rect.y += dy;
             }
-            Self::Text { pos, .. } | Self::Step { pos, .. } => {
+            Self::Text { pos, .. } | Self::Step { pos, .. } | Self::Stamp { pos, .. } => {
                 pos.x += dx;
                 pos.y += dy;
             }
@@ -557,6 +584,133 @@ impl Document {
 
         Some(Document {
             size: Size::new(w, h),
+            base: Arc::new(base),
+            objects,
+            next_id: self.next_id,
+        })
+    }
+
+    /// Snagit "Cut Out": remove a full-width (horizontal) or full-height
+    /// (vertical) band and join the two sides, shrinking the canvas by the band
+    /// thickness. Objects fully inside the removed band are dropped; objects
+    /// beyond it shift toward the origin by the band size; the rest stay put.
+    pub fn cut_out(&self, rect: Rect, horizontal: bool) -> Option<Document> {
+        let (bw, bh) = self.base.dimensions();
+        let (x0, y0, x1, y1) = rect.clamp_to(bw, bh)?;
+        let (new_w, new_h, base) = if horizontal {
+            let t = y1 - y0;
+            if t == 0 || t >= bh {
+                return None;
+            }
+            let nh = bh - t;
+            let top = image::imageops::crop_imm(&*self.base, 0, 0, bw, y0).to_image();
+            let bottom = image::imageops::crop_imm(&*self.base, 0, y1, bw, bh - y1).to_image();
+            let mut img = image::RgbaImage::new(bw, nh);
+            image::imageops::replace(&mut img, &top, 0, 0);
+            image::imageops::replace(&mut img, &bottom, 0, y0 as i64);
+            (bw, nh, img)
+        } else {
+            let t = x1 - x0;
+            if t == 0 || t >= bw {
+                return None;
+            }
+            let nw = bw - t;
+            let left = image::imageops::crop_imm(&*self.base, 0, 0, x0, bh).to_image();
+            let right = image::imageops::crop_imm(&*self.base, x1, 0, bw - x1, bh).to_image();
+            let mut img = image::RgbaImage::new(nw, bh);
+            image::imageops::replace(&mut img, &left, 0, 0);
+            image::imageops::replace(&mut img, &right, x0 as i64, 0);
+            (nw, bh, img)
+        };
+
+        let mut objects = Vec::with_capacity(self.objects.len());
+        for obj in &self.objects {
+            let b = obj.bounds();
+            if !b.is_finite() {
+                continue;
+            }
+            let (lo, hi, t) = if horizontal {
+                (b.y, b.y + b.h, (y1 - y0) as f32)
+            } else {
+                (b.x, b.x + b.w, (x1 - x0) as f32)
+            };
+            let (cut_lo, cut_hi) = if horizontal {
+                (y0 as f32, y1 as f32)
+            } else {
+                (x0 as f32, x1 as f32)
+            };
+            if hi <= cut_lo {
+                objects.push(obj.clone());
+            } else if lo >= cut_hi {
+                objects.push(if horizontal {
+                    obj.shifted(0.0, -t)
+                } else {
+                    obj.shifted(-t, 0.0)
+                });
+            }
+            // Objects overlapping the removed band are dropped (Snagit parity).
+        }
+
+        Some(Document {
+            size: Size::new(new_w, new_h),
+            base: Arc::new(base),
+            objects,
+            next_id: self.next_id,
+        })
+    }
+
+    /// Snagit "Move": lift a rect of the base image and re-place it offset by
+    /// (dx, dy); the source area is filled white. Objects fully inside the rect
+    /// travel with it. The canvas size is unchanged.
+    pub fn move_region(&self, rect: Rect, dx: f32, dy: f32) -> Option<Document> {
+        let (bw, bh) = self.base.dimensions();
+        let (x0, y0, x1, y1) = rect.clamp_to(bw, bh)?;
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let src = image::imageops::crop_imm(&*self.base, x0, y0, w, h).to_image();
+        let mut base = (*self.base).clone();
+        // Clear the source area to white.
+        for y in y0..y1 {
+            for x in x0..x1 {
+                base.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        // Destination, clipped to the canvas; copy only the overlapping part.
+        let dx = dx.round() as i64;
+        let dy = dy.round() as i64;
+        let (dx0, dy0) = (x0 as i64 + dx, y0 as i64 + dy);
+        let (cx0, cy0) = (dx0.max(0), dy0.max(0));
+        let (cx1, cy1) = (
+            (dx0 + w as i64).min(bw as i64),
+            (dy0 + h as i64).min(bh as i64),
+        );
+        if cx0 < cx1 && cy0 < cy1 {
+            let sx = (cx0 - dx0) as u32;
+            let sy = (cy0 - dy0) as u32;
+            let cw = (cx1 - cx0) as u32;
+            let ch = (cy1 - cy0) as u32;
+            let part = image::imageops::crop_imm(&src, sx, sy, cw, ch).to_image();
+            image::imageops::replace(&mut base, &part, cx0, cy0);
+        }
+
+        let mut objects = Vec::with_capacity(self.objects.len());
+        for obj in &self.objects {
+            let b = obj.bounds();
+            let inside = b.x >= x0 as f32
+                && b.y >= y0 as f32
+                && b.x + b.w <= x1 as f32
+                && b.y + b.h <= y1 as f32;
+            objects.push(if inside {
+                obj.shifted(dx as f32, dy as f32)
+            } else {
+                obj.clone()
+            });
+        }
+
+        Some(Document {
+            size: self.size,
             base: Arc::new(base),
             objects,
             next_id: self.next_id,
@@ -990,5 +1144,109 @@ mod tests {
         let d = Document::white(Size::new(8, 8));
         assert_eq!(d.size, Size::new(8, 8));
         assert_eq!(d.base.get_pixel(4, 4).0, [255, 255, 255, 255]);
+    }
+
+    fn striped_doc() -> Document {
+        // 10x10: rows 0-3 red, rows 4-6 green (the band), rows 7-9 blue.
+        let mut img = image::RgbaImage::new(10, 10);
+        for y in 0..10 {
+            let c = if y < 4 {
+                [255, 0, 0, 255]
+            } else if y < 7 {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            for x in 0..10 {
+                img.put_pixel(x, y, image::Rgba(c));
+            }
+        }
+        Document::new(img)
+    }
+
+    #[test]
+    fn cut_out_horizontal_joins_and_shifts_objects() {
+        let mut d = striped_doc();
+        let above = d.add(shape(Rect::new(0.0, 0.0, 5.0, 2.0))); // y 0-2, above band
+        let inside = d.add(shape(Rect::new(0.0, 4.0, 5.0, 2.0))); // y 4-6, in band
+        let below = d.add(shape(Rect::new(0.0, 10.0, 5.0, 2.0))); // padded y8-14, below band
+        let c = d
+            .cut_out(Rect::new(0.0, 4.0, 10.0, 3.0), true)
+            .expect("cut");
+        assert_eq!(c.size, Size::new(10, 7));
+        // Row 4 now holds what was row 7 (blue): the join is seamless.
+        assert_eq!(c.base.get_pixel(0, 3).0, [255, 0, 0, 255]);
+        assert_eq!(c.base.get_pixel(0, 4).0, [0, 0, 255, 255]);
+        assert!(c.get(above).is_some(), "above stays");
+        assert!(c.get(inside).is_none(), "inside dropped");
+        match c.get(below).map(|o| o.bounds()) {
+            Some(b) => assert_eq!(b.y, 5.0, "below shifts up by band 3"),
+            None => panic!("below lost"),
+        }
+    }
+
+    #[test]
+    fn cut_out_vertical_shrinks_width() {
+        let d = striped_doc();
+        let c = d
+            .cut_out(Rect::new(2.0, 0.0, 3.0, 10.0), false)
+            .expect("cut");
+        assert_eq!(c.size, Size::new(7, 10));
+    }
+
+    #[test]
+    fn cut_out_rejects_empty_or_full_band() {
+        let d = striped_doc();
+        assert!(d.cut_out(Rect::new(0.0, 4.0, 10.0, 0.0), true).is_none());
+        assert!(d.cut_out(Rect::new(0.0, 0.0, 10.0, 10.0), true).is_none());
+    }
+
+    #[test]
+    fn move_region_relocates_pixels_and_objects() {
+        let mut d = striped_doc();
+        // Lift the top-left 8x8 block and drop it 1 right / 1 down.
+        let obj = d.add(shape(Rect::new(2.0, 2.0, 2.0, 2.0)));
+        let m = d
+            .move_region(Rect::new(0.0, 0.0, 8.0, 8.0), 1.0, 1.0)
+            .expect("move");
+        assert_eq!(m.size, Size::new(10, 10), "canvas unchanged");
+        // Source cleared to white.
+        assert_eq!(m.base.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        // Destination now red.
+        assert_eq!(m.base.get_pixel(1, 1).0, [255, 0, 0, 255]);
+        match m.get(obj).map(|o| o.bounds()) {
+            Some(b) => assert_eq!((b.x, b.y), (1.0, 1.0)),
+            None => panic!("object lost"),
+        }
+    }
+
+    #[test]
+    fn stamp_bounds_shift_and_serde_roundtrip() {
+        let obj = AnnotObject::Stamp {
+            id: 0,
+            stamp: StampKind::Star,
+            pos: Point::new(50.0, 50.0),
+            size: 40.0,
+            color: Rgba::new(255, 0, 0, 255),
+        };
+        let b = obj.bounds();
+        assert_eq!((b.x, b.y, b.w, b.h), (30.0, 30.0, 40.0, 40.0));
+        let moved = obj.shifted(10.0, -5.0);
+        assert_eq!(moved.bounds().x, 40.0);
+        let json = serde_json::to_value(&obj).unwrap();
+        assert_eq!(json["kind"], "Stamp");
+        let back: AnnotObject = serde_json::from_value(json).unwrap();
+        assert_eq!(back, obj);
+    }
+
+    #[test]
+    fn move_region_clips_at_canvas_edge() {
+        let d = striped_doc();
+        // Push a block partly off-canvas; must not panic.
+        let m = d
+            .move_region(Rect::new(0.0, 0.0, 4.0, 4.0), 8.0, 8.0)
+            .expect("move");
+        assert_eq!(m.size, Size::new(10, 10));
+        assert_eq!(m.base.get_pixel(8, 8).0, [255, 0, 0, 255]);
     }
 }

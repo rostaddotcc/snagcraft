@@ -133,7 +133,8 @@ fn shadow_of(obj: &AnnotObject) -> Option<Shadow> {
         | AnnotObject::Highlighter { .. }
         | AnnotObject::Spotlight { .. }
         | AnnotObject::Magnify { .. }
-        | AnnotObject::BrushStroke { .. } => None,
+        | AnnotObject::BrushStroke { .. }
+        | AnnotObject::Stamp { .. } => None,
     }
 }
 
@@ -272,6 +273,65 @@ fn draw_object<F: Font>(img: &mut Surface, obj: &AnnotObject, ctx: &Ctx<'_, '_, 
             width,
             ..
         } => draw_brush_stroke(img, points, *color, *width),
+        AnnotObject::Stamp {
+            stamp, pos, size, color, ..
+        } => draw_stamp(img, *stamp, *pos, *size, *color),
+    }
+}
+
+/// Paint a built-in vector stamp centred on `pos` with overall `size`.
+fn draw_stamp(img: &mut Surface, kind: snagcraft_doc::StampKind, pos: Point, size: f32, color: Rgba) {
+    use snagcraft_doc::StampKind;
+    let s = size.max(8.0);
+    let r = s / 2.0;
+    let w = (s * 0.12).max(2.0);
+    let rect = Rect::new(pos.x - r, pos.y - r, s, s);
+    match kind {
+        StampKind::Check => {
+            let a = Point::new(pos.x - r * 0.7, pos.y);
+            let b = Point::new(pos.x - r * 0.2, pos.y + r * 0.55);
+            let c = Point::new(pos.x + r * 0.75, pos.y - r * 0.5);
+            stroke_polyline(img, &[a, b, c], color, w, false);
+        }
+        StampKind::Cross => {
+            draw_line(img, Point::new(pos.x - r * 0.6, pos.y - r * 0.6), Point::new(pos.x + r * 0.6, pos.y + r * 0.6), color, w);
+            draw_line(img, Point::new(pos.x + r * 0.6, pos.y - r * 0.6), Point::new(pos.x - r * 0.6, pos.y + r * 0.6), color, w);
+        }
+        StampKind::Star => {
+            let pts = star_outline(rect);
+            stroke_polyline(img, &pts, color, w, true);
+        }
+        StampKind::Heart => {
+            let lr = r * 0.5;
+            fill_circle(img, Point::new(pos.x - lr, pos.y - r * 0.25), lr, color);
+            fill_circle(img, Point::new(pos.x + lr, pos.y - r * 0.25), lr, color);
+            fill_triangle(img, [
+                Point::new(pos.x - r, pos.y - r * 0.1),
+                Point::new(pos.x + r, pos.y - r * 0.1),
+                Point::new(pos.x, pos.y + r),
+            ], color);
+        }
+        StampKind::Warning => {
+            let tri = [
+                Point::new(pos.x, pos.y - r),
+                Point::new(pos.x + r, pos.y + r * 0.8),
+                Point::new(pos.x - r, pos.y + r * 0.8),
+            ];
+            stroke_polyline(img, &tri, color, w, true);
+            draw_line(img, Point::new(pos.x, pos.y - r * 0.3), Point::new(pos.x, pos.y + r * 0.25), color, w);
+            fill_circle(img, Point::new(pos.x, pos.y + r * 0.5), w * 0.6, color);
+        }
+        StampKind::Smiley => {
+            draw_ellipse_outline(img, rect, color, w);
+            fill_circle(img, Point::new(pos.x - r * 0.35, pos.y - r * 0.25), r * 0.12, color);
+            fill_circle(img, Point::new(pos.x + r * 0.35, pos.y - r * 0.25), r * 0.12, color);
+            let mut mouth = Vec::new();
+            for i in 0..=8 {
+                let t = std::f32::consts::PI * (0.15 + 0.7 * (i as f32 / 8.0));
+                mouth.push(Point::new(pos.x + t.cos() * r * 0.55, pos.y + t.sin() * r * 0.55));
+            }
+            stroke_polyline(img, &mouth, color, w * 0.8, false);
+        }
     }
 }
 
@@ -1306,6 +1366,33 @@ mod tests {
 
     fn white_doc() -> Document {
         Document::white(Size::new(64, 64))
+    }
+
+    #[test]
+    fn every_stamp_kind_paints_pixels() {
+        use snagcraft_doc::StampKind;
+        for kind in [
+            StampKind::Check,
+            StampKind::Cross,
+            StampKind::Star,
+            StampKind::Heart,
+            StampKind::Warning,
+            StampKind::Smiley,
+        ] {
+            let mut doc = white_doc();
+            doc.add(AnnotObject::Stamp {
+                id: 0,
+                stamp: kind,
+                pos: Point::new(32.0, 32.0),
+                size: 40.0,
+                color: RED,
+            });
+            let img = composite::<ab_glyph::FontVec>(&doc, None);
+            let changed = (0..64)
+                .flat_map(|y| (0..64).map(move |x| (x, y)))
+                .any(|(x, y)| img.get_pixel(x, y).0 != [255, 255, 255, 255]);
+            assert!(changed, "{kind:?} stamp painted nothing");
+        }
     }
 
     fn px(img: &Surface, x: u32, y: u32) -> [u8; 4] {

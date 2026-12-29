@@ -73,6 +73,15 @@ pub struct Session {
     /// Content equality (not history depth) — depth stalls at the 80-step
     /// cap, which made edits past a full buffer look clean.
     saved_doc: Option<Document>,
+    /// W68: true while the document is a blank canvas created by `doc.new`
+    /// (startup / New canvas) rather than a loaded image. The UI overlays the
+    /// friendly empty-state guidance on a pristine blank canvas; loading any
+    /// image (`load_surface`) clears it. Annotations also hide the overlay.
+    blank_canvas: bool,
+    /// Monotonic counter bumped on every document-mutating command, so external
+    /// observers (the UI canvas cache, automation) can detect changes made
+    /// outside their own dispatch path (e.g. the control channel).
+    revision: u64,
     /// Bundled OFL faces for CPU text raster (family, bold, face). Built once
     /// from the text crate's embedded FontDb — identical in UI, CLI and export.
     faces: Vec<(String, bool, ab_glyph::FontArc)>,
@@ -143,6 +152,8 @@ impl Session {
             doc: None,
             history: History::default(),
             saved_doc: None,
+            blank_canvas: false,
+            revision: 0,
             faces,
             settings: snagcraft_io::settings::load(),
             #[cfg(feature = "native")]
@@ -216,7 +227,24 @@ impl Session {
 
     /// Replace the document with a captured/opened surface (clears history).
     pub fn load_surface(&mut self, surface: Surface) {
+        self.blank_canvas = false;
         self.replace_doc(Document::new(surface));
+    }
+
+    /// W68: a pristine blank canvas (from `doc.new`) with no annotations — the
+    /// UI shows the friendly empty-state guidance over it.
+    /// Document mutation counter (see `revision` field).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn is_blank_canvas(&self) -> bool {
+        self.blank_canvas
+            && self
+                .doc
+                .as_ref()
+                .map(|d| d.objects.is_empty())
+                .unwrap_or(false)
     }
 
     fn replace_doc(&mut self, doc: Document) {
@@ -259,6 +287,14 @@ impl Session {
         // losing edits through the close guard).
         if result.is_ok() && matches!(id, "doc.save" | "doc.save_as") {
             self.saved_doc = self.doc.clone();
+        }
+        if result.is_ok()
+            && (id.starts_with("edit.")
+                || id.starts_with("doc.")
+                || id.starts_with("capture.")
+                || matches!(id, "undo" | "redo" | "doc.open" | "doc.new"))
+        {
+            self.revision = self.revision.wrapping_add(1);
         }
         result
     }
@@ -513,6 +549,7 @@ fn cmd_doc_new(s: &mut Session, p: Value) -> Result<Value, CommandError> {
     } else {
         Document::white(size)
     });
+    s.blank_canvas = true;
     Ok(json!({"width": w as u32, "height": h as u32}))
 }
 
@@ -584,6 +621,10 @@ fn scale_object(obj: &AnnotObject, sx: f32, sy: f32) -> AnnotObject {
         AnnotObject::Step { pos, radius, .. } => {
             *pos = Point::new(pos.x * sx, pos.y * sy);
             *radius *= s;
+        }
+        AnnotObject::Stamp { pos, size, .. } => {
+            *pos = Point::new(pos.x * sx, pos.y * sy);
+            *size *= s;
         }
         AnnotObject::Callout { rect, size, .. } => {
             scale_rect(rect, sx, sy);
@@ -1341,6 +1382,7 @@ fn cmd_edit_blur(s: &mut Session, p: Value) -> Result<Value, CommandError> {
         "gaussian" => BlurMode::Gaussian,
         "pixelate" => BlurMode::Pixelate,
         "blackout" => BlurMode::Blackout,
+        "simplify" => BlurMode::Simplify,
         other => {
             return Err(CommandError::InvalidParams(format!(
                 "unknown blur mode '{other}'"
@@ -1376,6 +1418,34 @@ fn cmd_edit_crop(s: &mut Session, p: Value) -> Result<Value, CommandError> {
     let (w, h) = (cropped.size.w, cropped.size.h);
     s.doc = Some(cropped);
     Ok(json!({"width": w, "height": h}))
+}
+
+/// Snagit "Cut Out": remove a band and join the sides (shrinks the canvas).
+fn cmd_edit_cutout(s: &mut Session, p: Value) -> Result<Value, CommandError> {
+    let rect = p_rect(&p, "rect")?;
+    let horizontal = p.get("horizontal").and_then(Value::as_bool).unwrap_or(true);
+    let d = s.doc.as_ref().ok_or(CommandError::NoDoc)?;
+    let cut = d.cut_out(rect, horizontal).ok_or_else(|| {
+        CommandError::InvalidParams("cut-out band is empty or covers the whole image".into())
+    })?;
+    s.history.record(d);
+    let (w, h) = (cut.size.w, cut.size.h);
+    s.doc = Some(cut);
+    Ok(json!({"width": w, "height": h}))
+}
+
+/// Snagit "Move": lift a rect of the image and re-place it offset by (dx, dy).
+fn cmd_edit_moveregion(s: &mut Session, p: Value) -> Result<Value, CommandError> {
+    let rect = p_rect(&p, "rect")?;
+    let dx = p.get("dx").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let dy = p.get("dy").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let d = s.doc.as_ref().ok_or(CommandError::NoDoc)?;
+    let moved = d.move_region(rect, dx, dy).ok_or_else(|| {
+        CommandError::InvalidParams("move region is empty".into())
+    })?;
+    s.history.record(d);
+    s.doc = Some(moved);
+    Ok(json!({"dx": dx, "dy": dy}))
 }
 
 fn cmd_edit_bucket(s: &mut Session, p: Value) -> Result<Value, CommandError> {
@@ -1771,6 +1841,18 @@ pub fn registry() -> Vec<CommandSpec> {
             run: cmd_edit_crop,
         },
         CommandSpec {
+            id: "edit.cutout",
+            label: "Cut out a band and join the sides (Snagit Cut Out)",
+            params_doc: "{rect:{x,y,w,h}, horizontal?: bool (default true)}",
+            run: cmd_edit_cutout,
+        },
+        CommandSpec {
+            id: "edit.moveregion",
+            label: "Move a region of the image (Snagit Move)",
+            params_doc: "{rect:{x,y,w,h}, dx: f32, dy: f32}",
+            run: cmd_edit_moveregion,
+        },
+        CommandSpec {
             id: "edit.bucket",
             label: "Flood fill from seed",
             params_doc: "{seed:{x,y}, color:[r,g,b,a], tolerance}",
@@ -1978,6 +2060,22 @@ pub fn registry() -> Vec<CommandSpec> {
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_bumps_on_mutating_commands_only() {
+        let mut s = Session::new();
+        s.dispatch("doc.new", json!({"w": 32, "h": 32, "bg": "white"})).unwrap();
+        let r0 = s.revision();
+        assert!(r0 > 0, "doc.new must bump");
+        s.dispatch("session.info", json!({})).unwrap();
+        assert_eq!(s.revision(), r0, "read-only must not bump");
+        s.dispatch(
+            "edit.add",
+            json!({"object": {"kind": "Stamp", "id": 0, "stamp": "Check", "pos": {"x": 8.0, "y": 8.0}, "size": 16.0, "color": [255, 0, 0, 255]}}),
+        )
+        .unwrap();
+        assert!(s.revision() > r0, "edit.add must bump");
+    }
 
     #[test]
     fn record_audio_defaults_follow_the_persisted_settings() {
@@ -3239,11 +3337,11 @@ mod tests {
     }
 
     #[test]
-    fn native_registry_keeps_all_53_commands() {
+    fn native_registry_keeps_all_55_commands() {
         // Desktop contract: every command the UI, CLI and MCP know is present.
         // Bump deliberately when a wave adds a command.
         let ids: Vec<&str> = registry().iter().map(|c| c.id).collect();
-        assert_eq!(ids.len(), 53, "native registry drifted: {ids:?}");
+        assert_eq!(ids.len(), 55, "native registry drifted: {ids:?}");
         for native_only in [
             "capture.full",
             "capture.monitors",
@@ -3259,6 +3357,8 @@ mod tests {
             "upload.send",
             "clipboard.copy",
             "audio.sources",
+            "edit.cutout",
+            "edit.moveregion",
         ] {
             assert!(ids.contains(&native_only), "missing {native_only}");
         }

@@ -1,11 +1,12 @@
 /* SnagCraft — floating quick-capture widget.
    Two visual states inside one transparent, frameless window:
 
-     collapsed  → a 46x64 glass "flärp" — a vertical bookmark tab with the
-                  unicorn mark and a breathing accent spine
+     compact    → a 50x114 glass "flärp" — a vertical bookmark with the unicorn
+                  mark (hover/click to unfold, drag to move) and the two
+                  compact-mode quick buttons under it: Screenshot + Record
      expanded   → the 292x50 capture pill (grip + Full + Region + Rec + fold + close)
 
-   The WINDOW size changes with the state (58x74 ↔ 304x60, driven from Rust;
+   The WINDOW size changes with the state (62x124 ↔ 304x60, driven from Rust;
    see `windows.rs`), so nothing invisible ever blocks the desktop behind it.
    Both the tab and the pill are drag surfaces (`data-tauri-drag-region`,
    applied in `widget-main.ts`); buttons sit on top as ordinary controls. */
@@ -31,6 +32,12 @@
   --hover: rgba(255, 255, 255, 0.08);
   --press: rgba(255, 255, 255, 0.14);
   --danger: #ff6b6b;
+
+  /* One motion vocabulary for the flärp: a long, decelerating ease for the
+     unfold/fold itself and a shorter one for hover feedback. Everything the
+     widget animates uses these, so it moves as one object. */
+  --w-ease-soft: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --w-ease-unfold: cubic-bezier(0.16, 0.84, 0.28, 1);
 }
 
 :root[data-theme="light"] {
@@ -65,8 +72,8 @@ html, body {
 
 /* The window is only a hair larger than the drawn surface; the padding is the
    shadow's breathing room. Must match `WIDGET_*` in src-tauri/src/windows.rs:
-     collapsed 58x74 − (6px + 6px, 5px + 5px) = 46x64 tab
-     expanded 252x60 − (6px + 6px, 5px + 5px) = 240x50 pill */
+     compact  62x124 − (6px + 6px, 5px + 5px) = 50x114 tab
+     expanded 304x60 − (6px + 6px, 5px + 5px) = 292x50 pill */
 .widget-body {
   padding: 5px 6px;
   font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
@@ -85,8 +92,11 @@ html, body {
    - a 3px accent SPINE flush with the left edge — a bookmark ribbon, part of
      the tab's anatomy (an inset bar reads as a scrollbar), and the thing that
      makes the tab findable on any wallpaper;
-   - the unicorn mark (same silhouette as the File trigger and app icon),
-     enlarged and optically centred in the field right of the spine;
+   - no logo: the HEAD is a small unfold chevron (the mirror of the pill's fold
+     button) — hover or click it to unfold the pill, drag it to move;
+   - two COMPACT-MODE buttons under the chevron — Screenshot and Record — so
+     the two captures you reach for most are one click away without opening
+     the pill (they never unfold it: only the chevron does);
    - one tight corner (bottom-left) so the shape reads as a tab, not a button;
    - a slow, quiet breath on the spine while idle. It never moves, never
      blinks hard — it just refuses to be invisible. */
@@ -95,13 +105,14 @@ html, body {
   position: absolute;
   left: 0;
   top: 0;
-  display: grid;
-  place-items: center;
-  width: 46px;
-  height: 64px;
-  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 50px;
+  height: 114px;
+  padding: 7px 3px 5px 4px;
   border: 1px solid var(--stroke);
-  border-radius: 13px 13px 13px 5px;
+  border-radius: 14px 14px 14px 5px;
   background: var(--surface);
   /* Directional glass rim: specular top light, shaded bottom edge. */
   box-shadow: var(--shade-tab), inset 0 1px 0 var(--surface-edge),
@@ -113,30 +124,91 @@ html, body {
   overflow: hidden;
   backdrop-filter: blur(18px) saturate(150%);
   -webkit-backdrop-filter: blur(18px) saturate(150%);
-  transition: transform 140ms ease, opacity 120ms ease,
-              border-color 160ms ease, box-shadow 160ms ease, color 160ms ease;
+  /* Slower, softer than the old 140ms snap: the flärp eases in and out of the
+     pill instead of popping. Order matters — the delays below index it:
+     transform, opacity, border-color, box-shadow, color. */
+  transition: transform 360ms var(--w-ease-soft), opacity 300ms ease,
+              border-color 280ms ease, box-shadow 360ms ease, color 240ms ease;
 }
 .w-tab:hover {
   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-  color: var(--text);
   transform: translateY(-1px);
 }
-.w-tab:active { cursor: grabbing; transform: scale(0.97); }
-.w-tab:focus-visible {
+.w-tab:active { cursor: grabbing; transform: scale(0.985); }
+
+/* The head is the unfold chevron's hit target: hover/click unfolds the pill
+   and a press on it starts the drag (the tab and the head are drag regions). */
+.w-tab__head {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 100%;
+  height: 30px;
+  border-radius: 8px;
+  color: var(--muted);
+  cursor: grab;
+  transition: background-color 260ms ease, color 260ms ease;
+}
+.w-tab__head:active { cursor: grabbing; }
+.w-tab__head:hover { background: var(--hover); color: var(--text); }
+.w-tab__head:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--accent), 0 0 0 4px var(--accent-soft);
 }
-/* The tab glyph is NOT a `.w-icon` (that class pins pill-button icons to
-   17px and used to win the cascade here, shrinking the flärp's mark).
-   The mark's own artwork is biased right-of-centre in its 32-unit viewBox
-   (content spans x≈10–28, y≈2–29); the translate cancels that bias so the
-   silhouette sits optically centred in the field right of the spine. */
-.w-tab__glyph { display: block; transform: translate(-2px, 1.4px); }
-.w-tab__glyph svg { display: block; width: 30px; height: 30px; pointer-events: none; }
 
-/* The glyph must not be a hit target: the tab itself has to receive the
-   pointer so the native drag region (and the expand-on-hover) works. */
-.w-tab > * { pointer-events: none; }
+/* The glyph is NOT a `.w-icon` (that class pins pill-button icons to 17px and
+   used to win the cascade here). */
+.w-tab__glyph {
+  display: block;
+  transform: translateX(-1px);
+  transition: transform 380ms var(--w-ease-soft);
+}
+.w-tab__glyph svg { display: block; width: 15px; height: 15px; pointer-events: none; }
+/* The chevron leans out a little under the pointer — the mark answers the
+   hover that is about to unfold the pill. */
+.w-tab__head:hover .w-tab__glyph { transform: translateX(1px); }
+
+/* Compact-mode quick buttons (Screenshot, Record). Icon-only, flush under the
+   chevron so the flärp stays a narrow bookmark. */
+.w-tab__quick {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+.w-tq {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 220ms ease, color 220ms ease,
+              transform 200ms var(--w-ease-soft);
+}
+.w-tq:hover { background: var(--hover); color: var(--text); }
+.w-tq:active { background: var(--press); transform: scale(0.94); }
+.w-tq:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 4px var(--accent-soft);
+}
+.w-tq .w-icon, .w-tq .w-icon svg { width: 18px; height: 18px; }
+/* Record in the compact flärp: red dot idle, filled red Stop while a take
+   runs — the same language as the pill's Rec button. */
+.w-tq--rec { color: #e5484d; }
+.w-tq--rec:hover { background: rgba(229, 72, 77, 0.14); color: #e5484d; }
+.w-tq--rec.is-live {
+  background: #e5484d;
+  color: #ffffff;
+  animation: w-rec-pulse 1.8s ease-in-out infinite;
+}
+.w-tq--rec.is-live:hover { background: #d93a40; color: #ffffff; }
 
 /* The accent spine — shared by tab and pill so the two states read as one
    object. Absolutely positioned: it never joins the flex layout or the hit
@@ -154,7 +226,9 @@ html, body {
   background: linear-gradient(180deg, var(--accent-bright), var(--accent));
   pointer-events: none;
 }
-.w-tab .w-spine { animation: w-breathe 4.5s ease-in-out infinite; }
+/* 7s breath: slow enough to be calm company on the desktop rather than a
+   blinking indicator. */
+.w-tab .w-spine { animation: w-breathe 7s ease-in-out infinite; }
 /* A 1px light line where the ribbon meets the glass — a folded edge, not a
    painted stripe. Lives on ::after so the breathing box-shadow animation
    never overwrites it. */
@@ -174,14 +248,21 @@ html, body {
 }
 
 @keyframes w-breathe {
-  0%, 100% { opacity: 0.55; box-shadow: 0 0 0 rgba(61, 126, 194, 0); }
-  50%      { opacity: 1;    box-shadow: 0 0 10px var(--spine-glow); }
+  0%, 100% { opacity: 0.62; box-shadow: 0 0 0 rgba(61, 126, 194, 0); }
+  50%      { opacity: 1;    box-shadow: 0 0 9px var(--spine-glow); }
 }
 
+/* Unfold: the flärp fades back a hair later than the pill starts to arrive,
+   so the two states cross instead of blinking. */
 .w-widget[data-state="expanded"] .w-tab {
   opacity: 0;
   pointer-events: none;
-  transform: scale(0.92);
+  transform: scale(0.94) translateY(2px);
+}
+/* Fold: the pill leaves first (its 220ms fade), then the flärp fades in —
+   one continuous motion instead of two shapes swapping. */
+.w-widget[data-state="collapsed"] .w-tab {
+  transition-delay: 0ms, 90ms, 0ms, 0ms, 0ms;
 }
 
 /* --------------------------------------------------------------- the pill */
@@ -205,7 +286,10 @@ html, body {
   cursor: grab;
   backdrop-filter: blur(20px) saturate(150%);
   -webkit-backdrop-filter: blur(20px) saturate(150%);
-  transition: opacity 130ms ease, transform 170ms cubic-bezier(0.2, 0.75, 0.3, 1);
+  /* Unfolds out of the flärp's edge: scales from the left, decelerating, and
+     fades a touch faster than it settles so it never looks like it snapped. */
+  transform-origin: 0 50%;
+  transition: opacity 220ms ease, transform 420ms var(--w-ease-unfold);
 }
 .w-bar:active { cursor: grabbing; }
 
@@ -224,7 +308,7 @@ html, body {
 .w-widget[data-state="collapsed"] .w-bar {
   opacity: 0;
   pointer-events: none;
-  transform: translateY(3px) scale(0.96);
+  transform: translateY(4px) scale(0.94);
 }
 
 /* ------------------------------------------------------------ drag grip */
@@ -358,7 +442,7 @@ html, body {
    wallpapers and loses the "recording" signal. */
 .w-widget[data-recording="true"] .w-spine {
   background: #e5484d;
-  animation: w-breathe-red 1.6s ease-in-out infinite;
+  animation: w-breathe-red 1.9s ease-in-out infinite;
 }
 
 @keyframes w-breathe-red {
@@ -378,10 +462,11 @@ html, body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .w-tab, .w-bar, .w-btn, .w-grip,
+  .w-tab, .w-bar, .w-btn, .w-grip, .w-tab__head, .w-tab__glyph, .w-tq,
   .w-btn:not(.w-btn--ghost)::after { transition: none; }
   .w-tab:hover, .w-tab:active, .w-bar { transform: none; }
+  .w-tab__head:hover .w-tab__glyph { transform: translateX(-1px); }
   .w-tab .w-spine { animation: none; opacity: 0.9; }
-  .w-btn--rec.is-live { animation: none; }
+  .w-btn--rec.is-live, .w-tq--rec.is-live { animation: none; }
   .w-widget[data-recording="true"] .w-spine { animation: none; opacity: 1; }
 }

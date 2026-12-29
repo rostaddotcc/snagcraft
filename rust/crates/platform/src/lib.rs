@@ -36,7 +36,7 @@ mod trigger;
 
 pub use autostart::{autostart_enabled, set_autostart};
 pub use hotkeys::{HotkeyDef, HotkeyEvent, HotkeyHandle, spawn_hotkeys};
-pub use single_instance::{Instance, acquire_or_forward};
+pub use single_instance::{Instance, acquire_or_forward, acquire_waited, instance_alive};
 pub use tray::{TrayEvent, TrayHandle, spawn_tray, tray_available};
 pub use trigger::xdg_trigger;
 

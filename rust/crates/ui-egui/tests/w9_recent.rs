@@ -193,7 +193,7 @@ fn file_menu_offers_save_and_save_as() {
     let dir = scratch_dir("menu");
     let mut h = harness(&dir);
     h.run_steps(2);
-    h.get_by_label("File").click();
+    h.get_by_label("File").click_accesskit();
     h.run_steps(3);
     let _ = h.get_by_label("Save As…");
     assert!(

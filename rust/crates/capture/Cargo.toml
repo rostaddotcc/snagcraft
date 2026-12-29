@@ -20,6 +20,8 @@ serde.workspace = true
 ashpd = { workspace = true }
 tokio = { workspace = true }
 pipewire.workspace = true
+# W60: direct XGetImage fallback on plain X11 sessions without a portal.
+x11rb = "0.13"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 xcap = { workspace = true }

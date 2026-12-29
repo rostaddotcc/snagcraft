@@ -90,6 +90,11 @@ pub fn request_quit<R: Runtime>(app: &AppHandle<R>) {
     if let Some(flags) = app.try_state::<AppFlags>() {
         flags.set_force_quit();
     }
+    // Last chance to remember where the widget sat (a drag that ended less
+    // than the throttle window ago would otherwise be lost).
+    if let Some(widget) = widget_window(app) {
+        save_widget_position(&widget);
+    }
     app.exit(0);
 }
 
@@ -191,24 +196,34 @@ pub fn get_minimize_to_tray(flags: State<'_, AppFlags>) -> bool {
 //
 // Wayland caveats, stated plainly (tao docs: `set_always_on_top` and
 // `set_outer_position` are "Linux(Wayland): Unsupported"):
-//   * `always_on_top` is applied best-effort — on Wayland normal stacking
-//     applies until the user adds a KWin rule ("Keep above other windows").
+//   * `always_on_top` is applied best-effort — under Wayland the compositor
+//     owns stacking. On KDE Plasma the documented fix is a KWin window rule
+//     ("Keep above other windows"); `widget_rules.rs` installs one (with
+//     consent + restore) that also lets KWin REMEMBER the widget's position.
 //   * the top-right placement is best-effort too; under Wayland the compositor
-//     decides where the window appears.
-//   * `skip_taskbar` is an X11-only GTK hint and is ignored under Wayland.
+//     decides where the window appears. On X11/Windows/macOS the last user
+//     position is persisted here and restored at startup (see
+//     `save_widget_position` / `load_widget_position`).
+//   * `skip_taskbar` is an X11-only GTK hint and is ignored under Wayland
+//     (the KDE rule forces it compositor-side instead).
 // Everything essential — decorations(false), resizable(false), show/hide,
 // set_focus — does work under Wayland.
 
 /// Label of the widget webview window.
 pub const WIDGET_LABEL: &str = "widget";
 
+/// Window title of the widget. Unique against the editor ("SnagCraft" / a
+/// document name) so desktop-side window rules can match exactly this window
+/// (see `widget_rules.rs`). Keep in sync with widget.html's <title>.
+pub const WIDGET_TITLE: &str = "SnagCraft Widget";
+
 /// Size of the widget in its two visual states, in logical pixels. These must
 /// stay in step with `src/widget.css`:
 ///
-/// | state    | window  | drawn surface           |
-/// |----------|---------|-------------------------|
-/// | folded   | 58x74   | 46x64 tab ("flärp")     |
-/// | expanded | 304x60  | 292x50 capture pill     |
+/// | state    | window  | drawn surface                          |
+/// |----------|---------|----------------------------------------|
+/// | compact  | 62x124  | 50x114 tab ("flärp" + its 2 buttons)   |
+/// | expanded | 304x60  | 292x50 capture pill                    |
 ///
 /// The window genuinely changes size (see [`widget_apply_size`]) rather than
 /// keeping one large transparent surface: on Wayland a surface's input region
@@ -216,8 +231,8 @@ pub const WIDGET_LABEL: &str = "widget";
 /// clicks around a collapsed tab.
 const WIDGET_WIDTH: f64 = 304.0;
 const WIDGET_HEIGHT: f64 = 60.0;
-const WIDGET_TAB_WIDTH: f64 = 58.0;
-const WIDGET_TAB_HEIGHT: f64 = 74.0;
+const WIDGET_TAB_WIDTH: f64 = 62.0;
+const WIDGET_TAB_HEIGHT: f64 = 124.0;
 
 fn widget_window<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
     app.get_webview_window(WIDGET_LABEL)
@@ -228,7 +243,7 @@ fn widget_window<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
 fn build_widget<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, String> {
     let builder =
         WebviewWindowBuilder::new(app, WIDGET_LABEL, WebviewUrl::App("widget.html".into()))
-            .title("SnagCraft")
+            .title(WIDGET_TITLE)
             // Starts folded: an idle widget is a small tab, never a parked pill.
             .inner_size(WIDGET_TAB_WIDTH, WIDGET_TAB_HEIGHT)
             .decorations(false)
@@ -253,6 +268,23 @@ fn build_widget<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, Stri
         .build()
         .map_err(|err| format!("could not create the widget window: {err}"))?;
 
+    // GTK computes every min-size hint as MAX(content requisition, requested
+    // min) — see gtk_window_compute_hints — and the WebKit view reports a
+    // 200x200 preferred size. That silently inflated every widget size: live
+    // on KWin 6.8 (Wayland) the folded tab stuck at 200x200 and the pill at
+    // 304x200, leaving a large invisible input region around the glass. A 1x1
+    // size request on the webview container overrides the requisition, so the
+    // geometry hints set in `widget_apply_size` reach the compositor intact.
+    // The container is still ALLOCATED the full window size — the request
+    // only lowers the preferred-size floor.
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+        if let Ok(vbox) = window.default_vbox() {
+            vbox.set_size_request(1, 1);
+        }
+    }
+
     // Best-effort on Wayland (see module comment above).
     if let Err(err) = window.set_always_on_top(true) {
         eprintln!(
@@ -263,8 +295,138 @@ fn build_widget<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, Stri
     let tab = tauri::LogicalSize::new(WIDGET_TAB_WIDTH, WIDGET_TAB_HEIGHT);
     let _ = window.set_min_size(Some(tab));
     let _ = window.set_max_size(Some(tab));
-    place_top_right(&window, WIDGET_TAB_WIDTH);
+
+    // Come back where the user left the widget, when the platform lets a
+    // client position its window (X11/Windows/macOS). Under Wayland the
+    // compositor owns placement — on KDE the KWin rule from `widget_rules.rs`
+    // remembers the position instead. (tao's outer_position returns Ok with a
+    // stale (0,0) under Wayland rather than an error, so gate explicitly.)
+    let mut placed = false;
+    if !is_wayland_session() {
+        if let Some((x, y)) = load_widget_position() {
+            if position_is_on_screen(&window, x, y) {
+                placed = window
+                    .set_position(tauri::PhysicalPosition::new(x, y))
+                    .is_ok();
+            }
+        }
+    }
+    if !placed {
+        place_top_right(&window, WIDGET_TAB_WIDTH);
+    }
+
+    // Persist drag results: Moved fires on X11/Windows/macOS (never under
+    // Wayland, where outer_position is unsupported and the save is a no-op).
+    // Throttled so an interactive drag does not hammer the disk; the hide /
+    // close paths save the final position unthrottled.
+    let watcher = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::Moved(_) = event {
+            save_widget_position_throttled(&watcher);
+        }
+    });
     Ok(window)
+}
+
+/* ------------------------------------------- widget position persistence */
+
+/// Where the last widget position lives (per-user config, same base as the
+/// default-tool backup — not the webview's localStorage, which Rust cannot
+/// read and which a frontend reinstall would wipe).
+fn widget_position_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            home.join(".config")
+        });
+    base.join("snagcraft").join("widget-position.json")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedPosition {
+    x: i32,
+    y: i32,
+}
+
+fn load_widget_position() -> Option<(i32, i32)> {
+    let raw = std::fs::read_to_string(widget_position_path()).ok()?;
+    let saved: SavedPosition = serde_json::from_str(&raw).ok()?;
+    Some((saved.x, saved.y))
+}
+
+/// Read the window's current outer position and store it. No-op under
+/// Wayland — tao reports a stale (0,0) there and the compositor owns
+/// placement (KDE: the KWin rule remembers it instead).
+fn save_widget_position<R: Runtime>(window: &WebviewWindow<R>) {
+    if is_wayland_session() {
+        return;
+    }
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    let path = widget_position_path();
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let json = match serde_json::to_string(&SavedPosition { x: pos.x, y: pos.y }) {
+        Ok(json) => json,
+        Err(_) => return,
+    };
+    let _ = std::fs::write(path, json);
+}
+
+/// At most one write per 400 ms while a drag streams Moved events.
+fn save_widget_position_throttled<R: Runtime>(window: &WebviewWindow<R>) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST_SAVE_MS: AtomicI64 = AtomicI64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let last = LAST_SAVE_MS.load(Ordering::Relaxed);
+    if now - last < 400 {
+        return;
+    }
+    LAST_SAVE_MS.store(now, Ordering::Relaxed);
+    save_widget_position(window);
+}
+
+/// A saved spot is only usable when it is on a connected monitor — otherwise
+/// (display unplugged, resolution changed) the widget would vanish off-screen.
+fn position_is_on_screen<R: Runtime>(window: &WebviewWindow<R>, x: i32, y: i32) -> bool {
+    let Ok(monitors) = window.available_monitors() else {
+        return false;
+    };
+    monitors.iter().any(|m| {
+        let origin = m.position();
+        let size = m.size();
+        // 16px slack: a tab dragged slightly past an edge is still findable.
+        x >= origin.x - 16
+            && x < origin.x + size.width as i32
+            && y >= origin.y - 16
+            && y < origin.y + size.height as i32
+    })
+}
+
+/// The widget's default spot: top-right of the monitor it lives on, 16px in
+/// from the right edge and 32px down. Used for the first placement and as the
+/// seed position of the KDE window rule.
+pub fn widget_seed_position<R: Runtime>(app: &AppHandle<R>) -> Option<(i32, i32)> {
+    let window = widget_window(app).or_else(|| app.get_webview_window("main"))?;
+    let monitor = window.current_monitor().ok()??;
+    let scale = monitor.scale_factor();
+    let size = monitor.size();
+    let origin = monitor.position();
+    let x =
+        origin.x + size.width as i32 - (WIDGET_TAB_WIDTH * scale) as i32 - (16.0 * scale) as i32;
+    let y = origin.y + (32.0 * scale) as i32;
+    Some((x, y))
 }
 
 /// Ask the compositor to park the widget in the top-right corner, keeping its
@@ -285,30 +447,83 @@ fn place_top_right<R: Runtime>(window: &WebviewWindow<R>, logical_width: f64) {
     let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
 }
 
+/// Wayland session? GTK picks Wayland when a display is present unless
+/// GDK_BACKEND forces x11 (used for interactive XWayland testing).
+fn is_wayland_session() -> bool {
+    if std::env::var("GDK_BACKEND")
+        .map(|v| v.eq_ignore_ascii_case("x11"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+}
+
 /// Resize the widget for one visual state (see [`WIDGET_TAB_WIDTH`]).
 ///
-/// `set_size` is the only supported size path on Wayland; under X11 it also
-/// re-anchors the window so the pill grows leftwards from the tab's right edge
-/// instead of walking off the monitor.
+/// `set_size` is the only supported size path on Wayland. Where the client
+/// CAN position its window (X11/Windows/macOS) the right edge is anchored
+/// across the resize, so a widget the user dragged somewhere stays put
+/// instead of jumping back to the corner on every expand/collapse. Under
+/// Wayland `outer_position` is unsupported and the compositor keeps the
+/// top-left corner — nothing to anchor.
 fn widget_apply_size<R: Runtime>(window: &WebviewWindow<R>, expanded: bool) -> Result<(), String> {
     let (width, height) = if expanded {
         (WIDGET_WIDTH, WIDGET_HEIGHT)
     } else {
         (WIDGET_TAB_WIDTH, WIDGET_TAB_HEIGHT)
     };
-    // Unlock → new limits → resize → lock. GTK clamps `set_size` to the geometry
-    // hints, and a locked (resizable=false) window pins them to the OLD size —
-    // so the hints must move first, and the lock returns afterwards to keep the
-    // widget un-stretchable by hand between state changes.
+    // Capture the current right edge BEFORE the resize lands (X11/Win/mac
+    // only — under Wayland tao reports a stale position, and the compositor
+    // keeps the top-left corner across resizes anyway).
+    let anchor = if is_wayland_session() {
+        None
+    } else {
+        window.outer_position().ok().zip(window.inner_size().ok())
+    };
+    // Unlock → new limits → resize. GTK clamps `set_size` to the geometry
+    // hints, so the hints must move first.
     let size = tauri::LogicalSize::new(width, height);
     let _ = window.set_resizable(true);
     let _ = window.set_min_size(Some(size));
     let _ = window.set_max_size(Some(size));
     let result = window.set_size(size);
-    let _ = window.set_resizable(false);
+    // Re-lock ONLY where set_size actually moved the window. GTK pins the
+    // geometry hints to the CURRENT size when a window is made non-resizable;
+    // under Wayland resize is compositor-driven (gtk_window_resize is a
+    // no-op), so that pin would freeze the OLD size — measured live on
+    // KWin 6.8: the widget stuck at 200px tall with an invisible input
+    // region around the tab. There, min==max hints alone keep the widget
+    // un-stretchable, and KWin re-clamps the window when they change.
+    if !is_wayland_session() {
+        let _ = window.set_resizable(false);
+    }
     result.map_err(|err| format!("could not resize the widget: {err}"))?;
-    place_top_right(window, width);
+    if let Some((pos, old)) = anchor {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let new_w = (width * scale).round() as i32;
+        let monitor = window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .map(|m| (m.position().x, m.size().width as i32));
+        let x = anchored_x(pos.x, old.width as i32, new_w, monitor);
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, pos.y));
+    }
     Ok(())
+}
+
+/// New left edge that keeps the right edge fixed, clamped so the widget never
+/// grows off its monitor (a tab near the left edge grows rightwards instead).
+fn anchored_x(old_x: i32, old_w: i32, new_w: i32, monitor: Option<(i32, i32)>) -> i32 {
+    let x = old_x + old_w - new_w;
+    match monitor {
+        Some((left, width)) => x.clamp(left, (left + width - new_w).max(left)),
+        None => x,
+    }
 }
 
 fn show_widget<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
@@ -339,6 +554,7 @@ pub fn open_widget(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn close_widget(app: AppHandle) -> Result<(), String> {
     if let Some(window) = widget_window(&app) {
+        save_widget_position(&window);
         window
             .close()
             .map_err(|err| format!("could not close the widget: {err}"))?;
@@ -361,6 +577,7 @@ pub fn toggle_widget_for<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String>
     match widget_window(app) {
         Some(window) => {
             if window.is_visible().unwrap_or(false) {
+                save_widget_position(&window);
                 window
                     .hide()
                     .map_err(|err| format!("could not hide the widget: {err}"))?;
@@ -420,6 +637,7 @@ pub fn widget_capture(app: AppHandle, mode: String) -> Result<(), String> {
 fn record_from_widget(app: &AppHandle, start: bool) -> Result<(), String> {
     if start {
         if let Some(window) = widget_window(app) {
+            save_widget_position(&window);
             let _ = window.hide();
         }
         app.emit_to("main", "widget-record", ())
@@ -469,6 +687,7 @@ fn widget_resize(app: &AppHandle, expanded: bool) -> Result<(), String> {
 /// forward.
 fn capture_from_widget(app: &AppHandle, mode: &str) -> Result<(), String> {
     if let Some(window) = widget_window(app) {
+        save_widget_position(&window);
         let _ = window.hide();
     }
     app.emit_to(
@@ -568,9 +787,50 @@ mod tests {
 
         // Content boxes must match src/widget.css exactly:
         //   window − (6px + 6px horizontal, 5px + 5px vertical padding)
-        assert_eq!(WIDGET_TAB_WIDTH - 12.0, 46.0, "tab width");
-        assert_eq!(WIDGET_TAB_HEIGHT - 10.0, 64.0, "tab height");
+        assert_eq!(WIDGET_TAB_WIDTH - 12.0, 50.0, "tab width");
+        assert_eq!(WIDGET_TAB_HEIGHT - 10.0, 114.0, "tab height");
         assert_eq!(WIDGET_WIDTH - 12.0, 292.0, "pill width");
         assert_eq!(WIDGET_HEIGHT - 10.0, 50.0, "pill height");
+    }
+
+    #[test]
+    fn resize_keeps_the_right_edge_and_stays_on_monitor() {
+        // Tab at x=1858 (right edge 1920) expanding to the 304px pill:
+        // the right edge stays at 1920, the pill grows leftwards.
+        assert_eq!(anchored_x(1858, 62, 304, Some((0, 1920))), 1616);
+        // Collapsing back returns to the exact tab spot.
+        assert_eq!(anchored_x(1616, 304, 62, Some((0, 1920))), 1858);
+        // A tab near the LEFT edge cannot grow leftwards off-screen:
+        // clamped to the monitor's left edge instead.
+        assert_eq!(anchored_x(10, 62, 304, Some((0, 1920))), 0);
+        // Negative monitor origin (multi-monitor): clamped to THAT monitor.
+        assert_eq!(anchored_x(-1900, 62, 304, Some((-1920, 1920))), -1920);
+        // No monitor info → pure right-edge anchoring, no clamp.
+        assert_eq!(anchored_x(100, 62, 304, None), -142);
+    }
+
+    #[test]
+    fn saved_position_round_trips_and_rejects_garbage() {
+        // Hermetic: point XDG_CONFIG_HOME at a scratch dir so the real
+        // user config is never touched.
+        let dir = std::env::temp_dir().join("snagcraft-widget-position-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+
+        assert_eq!(load_widget_position(), None);
+        let path = widget_position_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"x":123,"y":456}"#).unwrap();
+        assert_eq!(load_widget_position(), Some((123, 456)));
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_widget_position(), None);
+
+        match prev {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

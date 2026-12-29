@@ -16,6 +16,9 @@ snagcraft-platform = { path = "../../crates/platform" }
 snagcraft-io = { path = "../../crates/io" }
 eframe.workspace = true
 egui.workspace = true
+# W52: bridge the `log` crate (winit/eframe report window problems there) into
+# tracing, so a failed viewport/window creation is actually visible.
+log = "0.4"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 image.workspace = true
