@@ -31,6 +31,12 @@ cd "$WORK"
 # is $ORIGIN/../lib, which then falls through to the system loader paths.
 rm -rf squashfs-root/usr/lib
 
+# The AppImage runtime extracts directories as 0700. Current appimagetool
+# rejects that root mode and warns on every unreadable directory; normalize
+# the extracted tree before repacking so other users can run the result.
+chmod -R a+rX squashfs-root
+chmod a+rx squashfs-root/AppRun
+
 PLUGIN="$(ls "$HOME"/.cache/tauri/linuxdeploy-plugin-appimage*.AppImage 2>/dev/null | head -1 || true)"
 if [ -z "$PLUGIN" ]; then
   echo "thin-appimage: linuxdeploy-plugin-appimage not found in ~/.cache/tauri (run a tauri build first)" >&2

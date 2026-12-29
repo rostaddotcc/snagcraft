@@ -3,7 +3,7 @@
 All notable changes to SnagCraft, newest first. Full release notes for every tag live on
 the [releases page](https://github.com/rostaddotcc/snagcraft/releases).
 
-## v1.6.1
+## v1.6.2
 - **The floating widget is quicker to use — and stays where you put it.** The compact
   flärp now has one-click **Screenshot** and **Record** buttons, folds itself after four
   seconds of pointer stillness, and never folds mid-drag. On X11, Windows and macOS its
@@ -38,6 +38,13 @@ the [releases page](https://github.com/rostaddotcc/snagcraft/releases).
   an explicit desktop session instead of inheriting the CI runner's environment, and
   non-UTF-8 `WAYLAND_DISPLAY` values keep their previous behaviour. This is a test
   reliability fix; the intended production Wayland logic is unchanged.
+- **Thin AppImage packaging fixed.** The repack step now normalizes directory permissions
+  after extraction, which current `appimagetool` releases require. The application binary
+  is unchanged, and the packaged directories are readable and executable by other users.
+
+## v1.6.1
+- Tagged during release preparation but not published because the thin AppImage CI step
+  failed. Superseded by v1.6.2, which contains the same feature set and the packaging fix.
 
 ## v1.6.0
 - Tagged during release preparation but not published because CI failed. Superseded by
