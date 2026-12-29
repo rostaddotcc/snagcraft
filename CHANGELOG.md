@@ -3,6 +3,37 @@
 All notable changes to SnagCraft, newest first. Full release notes for every tag live on
 the [releases page](https://github.com/rostaddotcc/snagcraft/releases).
 
+## v1.6.0
+- **The floating widget is quicker to use — and stays where you put it.** The compact
+  flärp now has one-click **Screenshot** and **Record** buttons, folds itself after four
+  seconds of pointer stillness, and never folds mid-drag. On X11, Windows and macOS its
+  position is remembered and the pill grows from the same right edge instead of jumping
+  back to the corner.
+- **Widget placement on KDE Plasma (Wayland).** Settings → General → **Widget placement**
+  can add one KWin window rule after explicit confirmation: keep the widget above other
+  windows, remember its position across restarts, and keep it out of the taskbar and
+  Alt+Tab. The previous configuration is backed up first, and **Remove the window rule**
+  restores it. On other Wayland desktops the compositor still decides stacking and placement.
+- **Widget sizing fixed on KDE Wayland.** WebKitGTK's 200×200 preferred size could leave a
+  large invisible input region around the glass. A 1×1 size request and Wayland-specific
+  resize handling keep the window at its real compact (62×124) and expanded (304×60) sizes.
+- **Recording playback is more reliable on Linux.** The in-app player now uses a
+  loopback-only, tokenized HTTP URL with Range support instead of `asset://`, which
+  WebKitGTK's GStreamer player cannot load. The server binds to `127.0.0.1`, serves only
+  registered recording files, and the existing ffmpeg frame fallback remains available.
+- **Better crash diagnostics.** Rust panics are written to `crash.log`, while UI and player
+  breadcrumbs go to `app.log`. Both tails are included in **Copy diagnostics**, so a failed
+  playback or a disappearing window leaves a trail instead of only a symptom.
+- **Persistent magnify-lens regression tests.** Three Playwright tests now prove that
+  annotated ink below a lens is magnified both on screen and in the `flatten()` export,
+  while objects above the lens keep their native size. The runner is pinned to
+  `@playwright/test` 1.66.1, Chromium only, one worker and local browser binaries. This
+  adds regression coverage; it does not change the lens behaviour itself.
+- **Updater verification expanded.** An opt-in live test downloads the published AppImage,
+  verifies its signature, announced byte count and executable mode. The regular test suite
+  also proves that a signed artifact replaces the installed file and that a tampered one is
+  refused without changing it.
+
 ## v1.5.8
 - **Check for updates from the tray.** The tray menu gained *Check for updates…*
   right above *Quit*: it brings the window back and runs the same check (and the
