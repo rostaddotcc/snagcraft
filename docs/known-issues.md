@@ -34,6 +34,28 @@ canvas + the exported PNG):
 | Same scene exported via `flatten()`, lens centre | — | 528/576 |
 | Arrow drawn *above* the lens, lens interior away from the badge | — | 0 (not magnified; drawn on top at 1:1) |
 
+**Persistent regression suite.** The hand-run probes above are now mechanised in
+`tests/editor/magnify-composite.spec.ts` (spec: `docs/magnify-regression-spec.md`).
+Three Playwright tests drive the real editor through the dev-only
+`window.__snagEditor` seam on `127.0.0.1:1420` — no mocks of `lensComposite`,
+`MagnifyRegion._render`, or `flatten()`:
+
+- **T1** — arrow ink below the lens appears inside the aperture on
+  `lowerCanvasEl` (raw-source control asserts ~0 ink in the base fixture).
+- **T2** — the same composite is present in the `flatten()` export PNG.
+- **T3** — an arrow drawn *above* the lens stays 1:1 (off-path aperture band
+  stays ink-free; the arrow exists at native scale outside the aperture).
+
+Run:
+
+```sh
+PLAYWRIGHT_BROWSERS_PATH="$PWD/.playwright-browsers" pnpm test:editor
+```
+
+Red-green proof (spec §6): reverting the `composer` preference in
+`MagnifyRegion._render` (`tools.ts`) makes T1 and T2 fail; restoring it makes
+them pass. Verified during implementation.
+
 **Original report (for the record).**
 
 **What you see.** Capture an image, draw an arrow / shape / text, then drop a

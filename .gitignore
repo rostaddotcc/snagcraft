@@ -7,3 +7,6 @@ src-tauri/gen/
 .vite/
 tmp/
 dist-ci/
+.playwright-browsers/
+playwright-report/
+test-results/
