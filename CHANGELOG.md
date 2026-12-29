@@ -3,7 +3,7 @@
 All notable changes to SnagCraft, newest first. Full release notes for every tag live on
 the [releases page](https://github.com/rostaddotcc/snagcraft/releases).
 
-## v1.6.0
+## v1.6.1
 - **The floating widget is quicker to use — and stays where you put it.** The compact
   flärp now has one-click **Screenshot** and **Record** buttons, folds itself after four
   seconds of pointer stillness, and never folds mid-drag. On X11, Windows and macOS its
@@ -14,13 +14,14 @@ the [releases page](https://github.com/rostaddotcc/snagcraft/releases).
   windows, remember its position across restarts, and keep it out of the taskbar and
   Alt+Tab. The previous configuration is backed up first, and **Remove the window rule**
   restores it. On other Wayland desktops the compositor still decides stacking and placement.
-- **Widget sizing fixed on KDE Wayland.** WebKitGTK's 200×200 preferred size could leave a
+- **Widget sizing on KDE Wayland.** WebKitGTK's 200×200 preferred size could leave a
   large invisible input region around the glass. A 1×1 size request and Wayland-specific
-  resize handling keep the window at its real compact (62×124) and expanded (304×60) sizes.
-- **Recording playback is more reliable on Linux.** The in-app player now uses a
-  loopback-only, tokenized HTTP URL with Range support instead of `asset://`, which
-  WebKitGTK's GStreamer player cannot load. The server binds to `127.0.0.1`, serves only
-  registered recording files, and the existing ffmpeg frame fallback remains available.
+  resize handling target the real compact (62×124) and expanded (304×60) sizes. The
+  KDE/KWin placement, restore and sizing flow still needs live validation on the target desktop.
+- **Linux recording playback.** The in-app player now uses a loopback-only, tokenized HTTP
+  URL with Range support instead of `asset://`, which WebKitGTK's GStreamer player cannot
+  load. The server binds to `127.0.0.1`, serves only registered recording files, and the
+  existing ffmpeg frame fallback remains available.
 - **Better crash diagnostics.** Rust panics are written to `crash.log`, while UI and player
   breadcrumbs go to `app.log`. Both tails are included in **Copy diagnostics**, so a failed
   playback or a disappearing window leaves a trail instead of only a symptom.
@@ -33,6 +34,14 @@ the [releases page](https://github.com/rostaddotcc/snagcraft/releases).
   verifies its signature, announced byte count and executable mode. The regular test suite
   also proves that a signed artifact replaces the installed file and that a tampered one is
   refused without changing it.
+- **Widget-rule tests are reproducible across desktop environments.** The tests now receive
+  an explicit desktop session instead of inheriting the CI runner's environment, and
+  non-UTF-8 `WAYLAND_DISPLAY` values keep their previous behaviour. This is a test
+  reliability fix; the intended production Wayland logic is unchanged.
+
+## v1.6.0
+- Tagged during release preparation but not published because CI failed. Superseded by
+  v1.6.1, which contains the same feature set and the widget-rule test fix.
 
 ## v1.5.8
 - **Check for updates from the tray.** The tray menu gained *Check for updates…*
